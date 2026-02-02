@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  trauso-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: trauso-app:latest
+    container_name: trauso-builder
+    volumes:
+      - .:/app
+      - /app/node_modules  # Don't sync node_modules
+      - /app/src-tauri/target  # Don't sync cargo target
+    working_dir: /app
+    entrypoint: /bin/bash
+    stdin_open: true
+    tty: true
+
+  trauso-runtime:
+    image: ubuntu:24.04
+    container_name: trauso-runtime
+    depends_on:
+      - trauso-builder
+    environment:
+      DISPLAY: ${DISPLAY}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - .:/app
+    working_dir: /app
+    entrypoint: /bin/bash
+    stdin_open: true
+    tty: true
+    network_mode: host  # Allow X11 access
