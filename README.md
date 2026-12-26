@@ -1,94 +1,80 @@
-# Trauso (TeraBox Downloader) v2
+# Trauso (TeraBox Downloader)
 
-![License](https://img.shields.io/github/license/basstimam/trauso)
-![Version](https://img.shields.io/github/v/tag/basstimam/trauso?label=version)
+![Version](https://img.shields.io/github/v/release/aruxyz/trauso?label=version)
 
-A modern, fast, and robust TeraBox file downloader built with **Tauri v2** (Rust + React). Now faster, lighter, and more reliable.
+A TeraBox downloader for Windows, built with **Tauri v2** (Rust + React) and powered by `aria2`.
 
-![Trauso Screenshot](ss/ss1.png)
+## Features
 
-## ✨ New Features (v0.1.1)
+- **Paste a link, pick files.** Browse shared folders, search, select, and download. Password-protected links are supported.
+- **Preview before downloading.** Look at pictures and play videos without saving them first. MP4 works best. Some formats (such as MKV or HEVC) may not play, but can still be downloaded.
+- **TeraBox sign-in when needed.** Some links require an account. You sign in inside a TeraBox window. The session is kept on your computer and sent only to TeraBox.
+- **Download queue.** One file at a time or up to 5, with pause, resume, and retry. Folder structure is kept, and the list is still there after you close the app.
+- **Speed limits** for all downloads or for each file.
+- **Automatic updates.** Trauso checks GitHub Releases on startup and asks before installing.
 
-- **🚀 Native Performance**: Built with Rust (Backend) and React (Frontend). Lightweight (~13MB) and blazing fast.
-- **🛡️ Robust Fetch Engine**: 
-  - Auto-fallback fetching (tries multiple API endpoints automatically).
-  - Handles generic "404" or "Unknown Error" gracefully.
-- **⚙️ Advanced Queue System**:
-  - **Sequential Mode (Default)**: Downloads files 1-by-1 for stability.
-  - **Parallel Mode**: Download up to 5 files simultaneously (Async).
-  - **Auto Server Switch**: Automatically switches between Server 1 and Server 2 if one fails.
-- **🖥️ Seamless Dashboard**: All-in-one interface. No more popup windows.
-  - Fetch, Select, and Monitor downloads in a single view.
-  - Native "Browse Folder" dialog for download location.
-- **🔄 Auto Update**: Automatically checks for updates from GitHub Releases.
-- **🛑 Graceful Control**: 
-  - Pause/Resume/Cancel individual downloads.
-  - "Clear All Queue" to remove pending/error items instantly.
-  - Background process management (auto-kill aria2 on exit).
+## Installation
 
-## 📥 Installation
+1. Open the [latest release](https://github.com/aruxyz/trauso/releases/latest).
+2. Download the file ending in `x64-setup.exe` and run it. No admin rights needed.
 
-1. Go to [Releases Page](https://github.com/basstimam/trauso/releases/latest).
-2. Download the latest `trauso_setup.exe` (Installer) or `trauso.exe` (Portable).
-3. **Run and Enjoy!** No Python or external dependencies required.
+The installer is not code-signed, so Windows SmartScreen may show an "unknown publisher" warning.
 
-## 📚 Usage guide
+## How to use
 
-1. **Paste URL**: Copy your TeraBox link (supports `terabox.com`, `1024terabox.com`, `terabox.app`, etc).
-2. **Fetch**: Click "Fetch". The file list will appear on the left.
-3. **Select Files**: Choose files you want to download (or "Select All").
-4. **Queue**: Click "Add to Queue". Files will move to the right panel.
-5. **Start**: If not auto-started, click "Start" to begin downloading.
+1. Paste a TeraBox link and press Enter.
+2. Enter the link password or sign in, if asked.
+3. Select the files you want and start the download.
+4. Follow progress on the download screen. Use **Show in folder** on a finished file to find it.
 
-### ⚙️ Settings (Top Right Gear Icon)
-- **Download Location**: Choose where files are saved.
-- **Download Server**: Force Server 1 or Server 2 (Default: Server 2).
-- **Download Mode**: Switch between Sequential (1-by-1) or Parallel downloads.
+Files are saved to `Downloads\Trauso` by default. Change the folder, the number of files at the same time, speed limits, and your TeraBox account in **Settings** (gear icon).
 
-## 🛠️ Development (Build from Source)
+## Troubleshooting
 
-### Prerequisites
-- [Node.js](https://nodejs.org/) (v18+)
-- [Rust](https://www.rust-lang.org/tools/install) (latest stable)
-- [C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (for Windows)
+- **The link cannot be read:** check that the whole link was copied, that it has not expired, and that your internet connection works.
+- **A file stops after signing in:** TeraBox refused that file for your account. Try again later or ask for a new link.
+- **Downloads are slow:** speed depends on TeraBox and your connection. Also check the speed limits in Settings.
+- **Unfinished downloads after reopening:** press **Resume all**.
 
-### Commands
+## Development
+
+Requirements: [Node.js](https://nodejs.org/) 22, [Rust](https://www.rust-lang.org/tools/install) (stable), and [C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
 
 ```bash
-# 1. Clone Repo
-git clone https://github.com/basstimam/trauso.git
+git clone https://github.com/aruxyz/trauso.git
 cd trauso
+npm ci
 
-# 2. Install Dependencies
-npm install
-
-# 3. Run Development Mode (Hot Reload)
-npm run tauri dev
-
-# 4. Build for Production (Output: src-tauri/target/release/)
-npm run tauri build
+npm run tauri dev                                        # run with hot reload
+cargo test --lib --manifest-path src-tauri/Cargo.toml    # Rust tests
+npm run tauri build                                      # build the installer
 ```
 
-## 🔍 Troubleshooting
+The installer is written to `src-tauri/target/release/bundle/nsis/`. A full build also signs the update files, so it needs `TAURI_SIGNING_PRIVATE_KEY`. Without the key, build with:
 
-**"Failed to get info" / 404 Error:**
-- Ensure the link is public and not password-protected (password support coming soon).
-- Try changing your IP/VPN if Cloudflare is blocking requests.
-- The app automatically tries multiple endpoints, so persistent errors usually mean the link is dead or IP banned.
+```bash
+npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
 
-**Download Speed Issues:**
-- Trauso uses `aria2` with multi-connection optimization. Speed depends on TeraBox servers and your ISP.
-- Try switching between "Server 1" and "Server 2" in Settings.
+## Releasing a new version
 
-## 📄 License
+1. Set the same new version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `package.json`, and update the lock files.
+2. Commit and push, then tag it, for example `git tag v1.2.0` and `git push origin v1.2.0`.
+3. GitHub Actions tests, builds, and creates a **draft** release with the installer and update files.
+4. Check the draft, then click **Publish**. Installed apps are offered the update on their next start.
 
-This project is licensed under the [MIT License](LICENSE).
+The repository needs the `TAURI_SIGNING_PRIVATE_KEY` secret (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if the key has one). It must match the public key in `tauri.conf.json`.
 
-## ☕ Support
+## License
+
+MIT. The bundled `aria2c.exe` is [aria2](https://github.com/aria2/aria2), licensed under [GPL-2.0](aria2/COPYING).
+
+## Support
 
 If you find this useful, consider supporting the development:
 
 [![Saweria](https://img.shields.io/badge/Saweria-Support%20via%20Saweria-orange)](https://saweria.co/arumam)
 
 ---
-*Disclaimer: This tool is for educational purposes only. Please respect copyright laws and TeraBox terms of service.*
+
+*Disclaimer: this tool is for educational purposes only. Please respect copyright law and the TeraBox terms of service.*

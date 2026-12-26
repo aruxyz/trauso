@@ -5,16 +5,44 @@ import type {
   DownloadLink,
   DownloadInfo,
   AppSettings,
+  TeraboxAccount,
+  StreamLink,
 } from "./types";
 
-export async function getTeraboxInfo(url: string): Promise<TeraboxInfo> {
-  return invoke<TeraboxInfo>("get_terabox_info", { url });
+export async function getTeraboxInfo(
+  url: string,
+  password?: string
+): Promise<TeraboxInfo> {
+  return invoke<TeraboxInfo>("get_terabox_info", { url, password });
 }
 
 export async function getDownloadLink(
   params: DownloadParams
 ): Promise<DownloadLink> {
   return invoke<DownloadLink>("get_download_link", { params });
+}
+
+export async function prepareStream(
+  params: DownloadParams,
+  name: string
+): Promise<StreamLink> {
+  return invoke<StreamLink>("prepare_stream", { params, name });
+}
+
+export async function releaseStream(streamId: string): Promise<void> {
+  return invoke<void>("release_stream", { streamId });
+}
+
+export async function teraboxAccount(): Promise<TeraboxAccount> {
+  return invoke<TeraboxAccount>("terabox_account");
+}
+
+export async function teraboxLogin(): Promise<void> {
+  return invoke<void>("terabox_login");
+}
+
+export async function teraboxLogout(): Promise<TeraboxAccount> {
+  return invoke<TeraboxAccount>("terabox_logout");
 }
 
 export async function extractShorturl(url: string): Promise<string | null> {

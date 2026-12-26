@@ -2,18 +2,29 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Aria2Options {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "max-connection-per-server")]
     pub max_connection_per_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub split: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "min-split-size")]
     pub min_split_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "user-agent")]
     pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub out: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "file-allocation")]
     pub file_allocation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "continue")]
     pub continue_download: Option<String>,
 }
@@ -22,12 +33,13 @@ impl Default for Aria2Options {
     fn default() -> Self {
         Self {
             dir: None,
-            max_connection_per_server: Some("16".to_string()),
-            split: Some("16".to_string()),
+            max_connection_per_server: Some("4".to_string()),
+            split: Some("4".to_string()),
             min_split_size: Some("1M".to_string()),
             user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()),
             out: None,
             header: None,
+            timeout: Some("180".to_string()),
             file_allocation: Some("none".to_string()),
             continue_download: Some("true".to_string()),
         }

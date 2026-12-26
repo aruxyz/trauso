@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Trauso - TeraBox Downloader",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "identifier": "com.trauso.app",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
@@ -13,16 +13,22 @@
     "windows": [
       {
         "title": "Trauso - TeraBox Downloader",
-        "width": 800,
-        "height": 600
+        "width": 1120,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 600,
+        "decorations": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' https: data: blob:; media-src http://stream.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost",
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src http://stream.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420"
     }
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -35,7 +41,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/basstimam/trauso/releases/latest/download/latest.json"
+        "https://github.com/aruxyz/trauso/releases/latest/download/latest.json"
       ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFMkEzMzE2QjA1N0EyMUMKUldRY29sZXdGak1xN2tYcitBcThKQTIxS1pIL3l5azZtMlEzY3RMalFYZTM0SEx2OFVCV1QzaFAK"
     }

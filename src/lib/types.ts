@@ -6,7 +6,19 @@ export interface TeraboxFileInfo {
   size: number | null;
   category: string | null;
   create_time: number | null;
+  /** Thumbnail image URL from TeraBox, if the file has one. */
+  thumb?: string | null;
+  /** Sub-folder inside the shared folder ("" or missing at the top). */
+  path?: string | null;
 }
+
+export type ShareErrorCode =
+  | "password_required"
+  | "wrong_password"
+  | "expired"
+  | "invalid_url"
+  | "login_required"
+  | "network";
 
 export interface TeraboxInfo {
   ok: boolean;
@@ -14,8 +26,16 @@ export interface TeraboxInfo {
   uk: number;
   sign: string;
   timestamp: number;
+  /** Lets the backend list the share again, also after a restart. */
+  share_key: string;
+  /** Every file in the share, folders already expanded (no is_dir rows). */
   list: TeraboxFileInfo[];
-  error_message?: string;
+  /** The link this share was read from. Set by the app, not by the backend. */
+  link?: string;
+  /** Name of the shared folder. */
+  title?: string | null;
+  error_code?: ShareErrorCode | null;
+  error_message?: string | null;
 }
 
 export interface DownloadParams {
@@ -25,12 +45,27 @@ export interface DownloadParams {
   timestamp: number;
   fs_id: string;
   mode: number;
+  /** Missing in lists saved before it existed. */
+  share_key?: string;
+}
+
+export type StreamErrorCode = ShareErrorCode | "unsupported_format" | "no_range";
+
+export interface StreamLink {
+  ok: boolean;
+  stream_id?: string | null;
+  url?: string | null;
+  content_type?: string | null;
+  size?: number | null;
+  error_code?: StreamErrorCode | null;
+  error_message?: string | null;
 }
 
 export interface DownloadLink {
   ok: boolean;
   download_link: string | null;
-  error_message?: string;
+  error_code?: ShareErrorCode | null;
+  error_message?: string | null;
 }
 
 export interface DownloadInfo {
@@ -78,3 +113,7 @@ export const BANDWIDTH_PRESETS: Array<{ label: string; value: number }> = [
   { label: "5 MB/s", value: 5120 },
   { label: "10 MB/s", value: 10240 },
 ]
+
+export interface TeraboxAccount {
+  signed_in: boolean;
+}

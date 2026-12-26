@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "resources": {
+      "../aria2/aria2c.exe": "aria2/aria2c.exe",
+      "../aria2/COPYING": "aria2/COPYING",
+      "../aria2/LICENSE.OpenSSL": "aria2/LICENSE.OpenSSL"
+    }
+  }
+}

@@ -1,40 +1,63 @@
 use crate::aria2::types::*;
+use rand::{distributions::Alphanumeric, Rng};
+use regex::Regex;
 use reqwest::Client;
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-const DEFAULT_RPC_URL: &str = "http://localhost:6800/jsonrpc";
 const ARIA2_START_UP_TIMEOUT: Duration = Duration::from_secs(5);
+
+static URL_IN_TEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://\S+").unwrap());
+
+/// aria2 errors can quote the download link with its tokens, and the UI keeps them.
+fn without_urls(message: &str) -> String {
+    URL_IN_TEXT.replace_all(message, "[link]").into_owned()
+}
+
+/// The aria2c process this app started, with the only way to talk to it.
+struct Daemon {
+    child: Child,
+    rpc_url: String,
+    secret: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 pub struct Aria2Client {
     client: Client,
-    rpc_url: String,
-    aria2_process: Mutex<Option<Child>>,
+    daemon: Mutex<Option<Daemon>>,
     max_overall_download_limit_kb_per_sec: Mutex<u64>,
     max_download_limit_kb_per_sec: Mutex<u64>,
 }
 
 impl Default for Aria2Client {
     fn default() -> Self {
-        Self::new(DEFAULT_RPC_URL, 0, 0)
+        Self::new()
     }
 }
 
 impl Aria2Client {
-    pub fn new(rpc_url: &str, max_overall_limit_kb_per_sec: u64, max_download_limit_kb_per_sec: u64) -> Self {
+    pub fn new() -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
+            .no_proxy()
             .build()
             .expect("Failed to create HTTP client");
 
         Self {
             client,
-            rpc_url: rpc_url.to_string(),
-            aria2_process: Mutex::new(None),
-            max_overall_download_limit_kb_per_sec: Mutex::new(max_overall_limit_kb_per_sec),
-            max_download_limit_kb_per_sec: Mutex::new(max_download_limit_kb_per_sec),
+            daemon: Mutex::new(None),
+            max_overall_download_limit_kb_per_sec: Mutex::new(0),
+            max_download_limit_kb_per_sec: Mutex::new(0),
         }
     }
 
@@ -49,60 +72,85 @@ impl Aria2Client {
         (overall, per_download)
     }
 
-    fn get_aria2_path() -> Option<PathBuf> {
-        let possible_paths = [
-            PathBuf::from("aria2/aria2c.exe"),
-            PathBuf::from("../aria2/aria2c.exe"),
-            PathBuf::from("../../aria2/aria2c.exe"),
-            PathBuf::from("_internal/aria2/aria2c.exe"),
-        ];
-
-        for path in &possible_paths {
-            if path.exists() {
-                return Some(path.clone());
-            }
-        }
-
-        if let Ok(output) = Command::new("aria2c").arg("--version").output() {
-            if output.status.success() {
-                return Some(PathBuf::from("aria2c"));
-            }
-        }
-
-        None
-    }
-
-    pub async fn start_daemon(&self) -> Result<(), String> {
-        if self.is_running().await {
+    /// Pushes the stored limits to the running daemon without restarting it.
+    pub async fn apply_bandwidth_limit(&self) -> Result<(), String> {
+        if !self.is_running().await {
             return Ok(());
         }
 
-        let aria2_path = Self::get_aria2_path().ok_or("aria2c not found")?;
+        let (overall, per_download) = self.get_bandwidth_limit();
+        let per_download = format!("{}K", per_download);
 
-        let overall_limit = *self.max_overall_download_limit_kb_per_sec.lock().unwrap();
-        let download_limit = *self.max_download_limit_kb_per_sec.lock().unwrap();
+        let _: String = self
+            .call(
+                "changeGlobalOption",
+                vec![serde_json::json!({
+                    "max-overall-download-limit": format!("{}K", overall),
+                    "max-download-limit": per_download,
+                })],
+            )
+            .await?;
 
-        let overall_limit_arg = format!("{}K", overall_limit);
-        let download_limit_arg = format!("{}K", download_limit);
+        // The global per-download value only covers new downloads.
+        let mut current = self.tell_active().await?;
+        current.extend(self.tell_waiting(0, 1000).await?);
+        for download in current {
+            // A download can finish in between, so a failure here is fine.
+            let _ = self
+                .call::<String>(
+                    "changeOption",
+                    vec![
+                        serde_json::json!(download.gid),
+                        serde_json::json!({ "max-download-limit": per_download }),
+                    ],
+                )
+                .await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn start_daemon(&self, aria2_path: &Path) -> Result<(), String> {
+        if self.is_running().await {
+            return Ok(());
+        }
+        self.daemon.lock().unwrap().take();
+
+        let (overall_limit, download_limit) = self.get_bandwidth_limit();
+
+        // A free port and a fresh secret per launch, so nothing else can steer aria2.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map_err(|e| format!("No free local port: {}", e))?
+            .port();
+        let secret: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(32)
+            .map(char::from)
+            .collect();
 
         let args = [
-            "--enable-rpc",
-            "--rpc-listen-all=false",
-            "--rpc-listen-port=6800",
-            "--max-concurrent-downloads=5",
-            "--max-connection-per-server=16",
-            "--split=16",
-            "--min-split-size=1M",
-            &format!("--max-overall-download-limit={}", overall_limit_arg),
-            &format!("--max-download-limit={}", download_limit_arg),
-            "--file-allocation=none",
-            "--continue=true",
-            "--auto-file-renaming=true",
-            "--allow-overwrite=false",
+            "--no-conf=true".to_string(),
+            "--enable-rpc".to_string(),
+            "--rpc-listen-all=false".to_string(),
+            format!("--rpc-listen-port={}", port),
+            format!("--rpc-secret={}", secret),
+            format!("--stop-with-process={}", std::process::id()),
+            "--max-concurrent-downloads=5".to_string(),
+            "--max-connection-per-server=4".to_string(),
+            "--split=4".to_string(),
+            "--min-split-size=1M".to_string(),
+            format!("--max-overall-download-limit={}K", overall_limit),
+            format!("--max-download-limit={}K", download_limit),
+            "--file-allocation=none".to_string(),
+            "--continue=true".to_string(),
+            "--auto-file-renaming=true".to_string(),
+            "--allow-overwrite=false".to_string(),
         ];
 
-        let mut cmd = Command::new(&aria2_path);
+        let mut cmd = Command::new(aria2_path);
         cmd.args(&args)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -115,7 +163,11 @@ impl Aria2Client {
         let child = cmd.spawn()
             .map_err(|e| format!("Failed to start aria2c: {}", e))?;
 
-        *self.aria2_process.lock().unwrap() = Some(child);
+        *self.daemon.lock().unwrap() = Some(Daemon {
+            child,
+            rpc_url: format!("http://127.0.0.1:{}/jsonrpc", port),
+            secret,
+        });
 
         let start = std::time::Instant::now();
         while start.elapsed() < ARIA2_START_UP_TIMEOUT {
@@ -125,16 +177,13 @@ impl Aria2Client {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
+        self.daemon.lock().unwrap().take();
         Err("aria2c failed to start within timeout".to_string())
     }
 
     pub async fn stop_daemon(&self) -> Result<(), String> {
-        if let Some(mut child) = self.aria2_process.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-
         let _ = self.shutdown().await;
+        self.daemon.lock().unwrap().take();
         Ok(())
     }
 
@@ -145,25 +194,34 @@ impl Aria2Client {
     async fn call<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
-        params: Vec<serde_json::Value>,
+        mut params: Vec<serde_json::Value>,
     ) -> Result<T, String> {
+        let (rpc_url, secret) = self
+            .daemon
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| (d.rpc_url.clone(), d.secret.clone()))
+            .ok_or("aria2 is not running")?;
+        params.insert(0, serde_json::json!(format!("token:{}", secret)));
         let request = Aria2RpcRequest::new(method, params);
 
         let response = self
             .client
-            .post(&self.rpc_url)
+            .post(&rpc_url)
             .json(&request)
             .send()
             .await
-            .map_err(|e| format!("RPC request failed: {}", e))?;
+            .map_err(|e| format!("RPC request failed: {}", e.without_url()))?;
 
         let rpc_response: Aria2RpcResponse<T> = response
             .json()
             .await
-            .map_err(|e| format!("Failed to parse RPC response: {}", e))?;
+            .map_err(|e| format!("Failed to parse RPC response: {}", e.without_url()))?;
 
         if let Some(error) = rpc_response.error {
-            return Err(format!("aria2 error: {} (code: {})", error.message, error.code));
+            let message = without_urls(&error.message);
+            return Err(format!("aria2 error: {} (code: {})", message, error.code));
         }
 
         rpc_response.result.ok_or("Empty response from aria2".to_string())
@@ -226,7 +284,7 @@ impl Aria2Client {
             speed,
             progress,
             status: DownloadStatus::from(status.status.as_str()),
-            error_message: status.error_message,
+            error_message: status.error_message.as_deref().map(without_urls),
         })
     }
 
@@ -284,23 +342,6 @@ impl Aria2Client {
         self.call("shutdown", vec![]).await
     }
 
-    pub async fn change_global_option(&self, key: &str, value: &str) -> Result<String, String> {
-        self.call(
-            "changeGlobalOption",
-            vec![
-                serde_json::json!({ key: value }),
-            ],
-        ).await
-    }
-
-    pub async fn get_global_option(&self, key: &str) -> Result<String, String> {
-        let result: serde_json::Value = self.call("getGlobalOption", vec![]).await?;
-        result.get(key)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or(format!("Option {} not found", key))
-    }
-
     pub async fn get_all_downloads(&self) -> Result<Vec<DownloadInfo>, String> {
         let mut all_downloads = Vec::new();
 
@@ -332,11 +373,16 @@ impl Aria2Client {
     }
 }
 
-impl Drop for Aria2Client {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.aria2_process.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_are_removed_from_error_messages() {
+        assert_eq!(
+            without_urls("Failed: URI=https://d.example.com/f?sign=secret (403)"),
+            "Failed: URI=[link] (403)"
+        );
+        assert_eq!(without_urls("Network problem"), "Network problem");
     }
 }
