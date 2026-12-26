@@ -50,15 +50,27 @@ impl ShareError {
         Self { code, message: message.into() }
     }
 
-    fn network(message: impl Into<String>) -> Self {
-        Self::new("network", message)
+    /// TeraBox answered, but refused or sent something unusable.
+    fn busy(message: impl Into<String>) -> Self {
+        Self::new("busy", message)
     }
 }
 
 impl From<reqwest::Error> for ShareError {
     fn from(e: reqwest::Error) -> Self {
         // The URL carries tokens, so it is dropped from the message.
-        Self::network(format!("Could not reach TeraBox: {}", e.without_url()))
+        let code = reqwest_code(&e);
+        Self::new(code, format!("Could not reach TeraBox: {}", e.without_url()))
+    }
+}
+
+/// A builder error means TeraBox gave an address that cannot be requested.
+/// Anything else is the connection failing or timing out.
+pub(super) fn reqwest_code(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        "busy"
+    } else {
+        "network"
     }
 }
 
@@ -219,7 +231,8 @@ impl TeraboxApi {
                 tokio::time::timeout(LINK_TIMEOUT, self.fetch_download_link(&params, user))
                     .await
                     .unwrap_or_else(|_| {
-                        Err(ShareError::network(
+                        Err(ShareError::new(
+                            "network",
                             "TeraBox took more than 3 minutes to give the download link, try again",
                         ))
                     })
@@ -313,7 +326,7 @@ impl TeraboxApi {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|location| response.url().join(location).ok())
                     .filter(|next| next.scheme() == "https" && is_terabox_host(next.host_str()))
-                    .ok_or_else(|| ShareError::network("Unexpected redirect from TeraBox"))?;
+                    .ok_or_else(|| ShareError::busy("Unexpected redirect from TeraBox"))?;
                 url = next.to_string();
                 continue;
             }
@@ -323,14 +336,14 @@ impl TeraboxApi {
                 .captures(&page)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
-                .ok_or_else(|| ShareError::network("TeraBox did not give a session token"))?;
+                .ok_or_else(|| ShareError::busy("TeraBox did not give a session token"))?;
             let url = Url::parse(&url)
-                .map_err(|_| ShareError::network("Unexpected redirect from TeraBox"))?;
+                .map_err(|_| ShareError::busy("Unexpected redirect from TeraBox"))?;
             session.base = url.origin().ascii_serialization();
             return Ok(session);
         }
 
-        Err(ShareError::network("Too many redirects from TeraBox"))
+        Err(ShareError::busy("Too many redirects from TeraBox"))
     }
 
     async fn json(
@@ -343,10 +356,9 @@ impl TeraboxApi {
             .header(header::REFERER, session.base.as_str());
         let response = self.send(session, request).await?;
         let status = response.status();
-        response
-            .json::<Value>()
-            .await
-            .map_err(|_| ShareError::network(format!("Unexpected reply from TeraBox ({})", status)))
+        let body = response.bytes().await?;
+        serde_json::from_slice(&body)
+            .map_err(|_| ShareError::busy(format!("Unexpected reply from TeraBox ({})", status)))
     }
 
     async fn fetch_info(
@@ -407,7 +419,7 @@ impl TeraboxApi {
 
         let shareid = int(&info["shareid"]).or_else(|| int(&info["share_id"]));
         let (Some(shareid), Some(uk)) = (shareid, int(&info["uk"])) else {
-            return Err(ShareError::network("TeraBox reply is missing the share id"));
+            return Err(ShareError::busy("TeraBox reply is missing the share id"));
         };
         if let Some(randsk) = info["randsk"].as_str().filter(|s| !s.is_empty()) {
             session.sekey = Some(url_decode(randsk));
@@ -432,6 +444,10 @@ impl TeraboxApi {
             .query(&[("surl", key), ("jsToken", session.js_token.as_str())])
             .form(&[("pwd", password), ("vcode", ""), ("vcode_str", "")]);
         let reply = self.json(session, request).await?;
+        // A captcha here would otherwise show up later as a wrong password.
+        if errno(&reply) == -62 {
+            return Err(share_error(-62, true));
+        }
         if errno(&reply) == 0 {
             if let Some(randsk) = reply["randsk"].as_str().filter(|s| !s.is_empty()) {
                 let host = Url::parse(&session.base).ok();
@@ -490,7 +506,7 @@ impl TeraboxApi {
             let Some((dir, next_prefix)) = folders.pop() else { break };
             visited += 1;
             if visited > MAX_FOLDERS || files.len() >= MAX_FILES {
-                return Err(ShareError::network("This share is too large to list"));
+                return Err(ShareError::new("too_large", "This share is too large to list"));
             }
             prefix = next_prefix;
             entries = self.list_folder(session, key, Some(&dir)).await?;
@@ -709,7 +725,7 @@ impl TeraboxApi {
     /// Follows the link's redirects here, checking the host before each cookie,
     /// and returns the final address for aria2.
     async fn resolve(&self, link: &str, user: &CookieJar) -> Result<String, ShareError> {
-        let unexpected = || ShareError::network("Unexpected redirect from TeraBox");
+        let unexpected = || ShareError::busy("Unexpected redirect from TeraBox");
         let mut url = Url::parse(link).map_err(|_| unexpected())?;
 
         for _ in 0..6 {
@@ -739,10 +755,10 @@ impl TeraboxApi {
             }
             return Err(match status.as_u16() {
                 401 | 403 => refusal_error(&small_body(response).await),
-                _ => ShareError::network(format!("TeraBox refused the file ({})", status)),
+                _ => ShareError::busy(format!("TeraBox refused the file ({})", status)),
             });
         }
-        Err(ShareError::network("Too many redirects from TeraBox"))
+        Err(ShareError::busy("Too many redirects from TeraBox"))
     }
 
     async fn first_byte(&self, url: &Url, cookie: Option<&str>) -> Result<Response, ShareError> {
@@ -773,18 +789,22 @@ async fn small_body(mut response: Response) -> Vec<u8> {
 /// about the file itself is treated as a sign-in problem.
 fn refusal_error(body: &[u8]) -> ShareError {
     let reply = serde_json::from_slice::<Value>(body).unwrap_or_default();
-    match int(&reply["error_code"]).or_else(|| int(&reply["errno"])) {
-        Some(31360 | 31362) => ShareError::network("The TeraBox download link expired, try again"),
-        Some(31066) => ShareError::new("expired", "This file is no longer on TeraBox"),
-        Some(31034) => ShareError::network("TeraBox is limiting downloads, try again later"),
-        Some(31326) => ShareError::network("TeraBox refused to serve this file"),
-        _ => login_required(),
-    }
+    let Some(code) = int(&reply["error_code"]).or_else(|| int(&reply["errno"])) else {
+        return login_required();
+    };
+    let (kind, message) = match code {
+        31360 | 31362 => ("busy", "The TeraBox download link expired, try again"),
+        31066 => ("expired", "This file is no longer on TeraBox"),
+        31034 => ("busy", "TeraBox is limiting downloads, try again later"),
+        31326 => ("busy", "TeraBox refused to serve this file"),
+        _ => return login_required(),
+    };
+    ShareError::new(kind, format!("{message} (error {code})"))
 }
 
 fn cookie_value(cookie: &str) -> Result<header::HeaderValue, ShareError> {
     let mut value = header::HeaderValue::from_str(cookie)
-        .map_err(|_| ShareError::network("The TeraBox session could not be used"))?;
+        .map_err(|_| ShareError::busy("The TeraBox session could not be used"))?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -802,13 +822,18 @@ fn share_error(code: i64, has_password: bool) -> ShareError {
             ShareError::new("wrong_password", "Wrong password for this share")
         }
         -9 | -12 | 400141 => ShareError::new("password_required", "This share needs a password"),
-        105 | 140 => ShareError::new("invalid_url", "This share link does not exist"),
-        -21 | -7 | 10 | 117 | 133 | 145 => {
-            ShareError::new("expired", "This share has expired or was removed")
-        }
+        105 | 140 => ShareError::new(
+            "invalid_url",
+            format!("This share link does not exist (error {code})"),
+        ),
+        // -4 is what TeraBox sends for content that was deleted.
+        -4 | -21 | -7 | 10 | 117 | 133 | 145 => ShareError::new(
+            "expired",
+            format!("This share has expired or was removed (error {code})"),
+        ),
         -6 | 31045 => login_required(),
-        -62 => ShareError::network("TeraBox is asking for a captcha, try again later"),
-        _ => ShareError::network(format!("TeraBox returned error {}", code)),
+        -62 => ShareError::busy("TeraBox is asking for a captcha, try again later (error -62)"),
+        _ => ShareError::busy(format!("TeraBox returned error {}", code)),
     }
 }
 
@@ -954,7 +979,28 @@ mod tests {
         let code = |body: &str| refusal_error(body.as_bytes()).code;
         assert_eq!(code(r#"{"error_code":31045}"#), "login_required");
         assert_eq!(code("not json"), "login_required");
-        assert_eq!(code(r#"{"error_code":31360}"#), "network");
+        assert_eq!(code(r#"{"error_code":31360}"#), "busy");
+        assert_eq!(code(r#"{"errno":31034}"#), "busy");
+        assert_eq!(code(r#"{"errno":31066}"#), "expired");
+    }
+
+    #[test]
+    fn share_errors_say_what_happened() {
+        for (errno, code) in [(-4, "expired"), (-21, "expired"), (-62, "busy"), (-999, "busy")] {
+            let error = share_error(errno, false);
+            assert_eq!(error.code, code, "{errno}");
+            assert!(error.message.contains(&errno.to_string()), "{errno}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_connection_failures_are_network_errors() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        // Nothing listens on port 1.
+        let refused = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert_eq!(ShareError::from(refused).code, "network");
+        let unusable = client.get("not a url").send().await.unwrap_err();
+        assert_eq!(ShareError::from(unusable).code, "busy");
     }
 
     #[test]

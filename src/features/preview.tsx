@@ -1,16 +1,14 @@
-import { useEffect } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
-import { Thumb, Tick } from "./media";
-import { Header, ShelfStage, useEscape } from "./parts";
-import { downloadStyle, openBox, PlayerBar, PlayerPicture, useFullscreen } from "./player";
+import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, File, X } from "lucide-react";
+import { Check, Name, Picture } from "./media";
+import { useEscape } from "./parts";
+import { downloadStyle, PlayerBar, PlayerPicture, useFullscreen } from "./player";
 import { setFullscreen, usePlayer } from "./use-player";
-import { useCompact, type SpineItem } from "./shelf";
 import { formatSize, kindOf } from "../lib/files";
 import type { TeraboxFileInfo } from "../lib/types";
+import type { ErrorAction } from "./errors";
 
 interface PreviewProps {
-  title: string;
-  tools: React.ReactNode;
   files: TeraboxFileInfo[];
   id: string;
   selected: Set<string>;
@@ -21,7 +19,7 @@ interface PreviewProps {
 
 const LABEL = { photo: "Photo", video: "Video", other: "File" };
 
-export function Preview({ title, tools, files, id, selected, onShow, onToggle, onDownload }: PreviewProps) {
+export function Preview({ files, id, selected, onShow, onToggle, onDownload }: PreviewProps) {
   const index = files.findIndex((f) => f.fs_id === id);
   const file = files[index];
   const go = (step: number) => {
@@ -30,11 +28,35 @@ export function Preview({ title, tools, files, id, selected, onShow, onToggle, o
     setFullscreen(null, false);
     onShow(next.fs_id);
   };
-  const video = !!file && kindOf(file) === "video";
+  const kind = file && kindOf(file);
+  const video = kind === "video";
   const player = usePlayer(file);
   const { full, idle, ...guard } = useFullscreen(player);
-  const compact = useCompact();
   const open = player.phase === "open";
+  const close = useRef<HTMLButtonElement>(null);
+  const current = useRef(id);
+  current.current = id;
+  const [origin] = useState(() => document.activeElement as HTMLElement | null);
+
+  // The screen under the preview cannot be reached; closing returns to the file's tile.
+  useEffect(() => {
+    const under = [...document.querySelectorAll("[data-under]")];
+    under.forEach((el) => el.setAttribute("inert", ""));
+    close.current?.focus();
+    return () => {
+      under.forEach((el) => el.removeAttribute("inert"));
+      const tile = document.querySelector<HTMLElement>(`[data-tile="${CSS.escape(current.current)}"] button`);
+      (tile ?? origin)?.focus({ preventScroll: false });
+    };
+  }, []);
+
+  // Changing file removes the control that had focus; it moves to the new file.
+  useEffect(() => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const stage = player.stage.current;
+    (stage?.querySelector<HTMLElement>('[data-focus="play"]') ?? stage)?.focus({ preventScroll: true });
+  }, [id]);
+
   // Escape takes off one layer at a time.
   useEscape(() => {
     if (document.fullscreenElement) setFullscreen(null, false);
@@ -48,6 +70,8 @@ export function Preview({ title, tools, files, id, selected, onShow, onToggle, o
       if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || target.closest("select, dialog") || (target.matches("input") && !range)) return;
       if (document.querySelector("dialog[open], [data-away]")) return;
       const inside = !!player.stage.current?.contains(target);
+      // A focused button keeps Space for itself.
+      const space = target.matches("button") ? undefined : player.toggle;
       const actions: Record<string, (() => void) | undefined> = open
         ? {
             ArrowLeft: () => player.seekBy(-5),
@@ -58,12 +82,11 @@ export function Preview({ title, tools, files, id, selected, onShow, onToggle, o
             PageDown: () => go(1),
             Home: target.getAttribute("aria-label") === "Position" ? () => player.seek(0) : undefined,
             End: target.getAttribute("aria-label") === "Position" ? () => player.seek(player.duration) : undefined,
-            // A focused button keeps Space for itself.
-            " ": target.matches("button") ? undefined : player.toggle,
+            " ": space,
             f: inside ? () => setFullscreen(player.stage.current, !full) : undefined,
             m: inside ? player.toggleMute : undefined,
           }
-        : { ArrowLeft: () => go(-1), ArrowRight: () => go(1) };
+        : { ArrowLeft: () => go(-1), ArrowRight: () => go(1), PageUp: () => go(-1), PageDown: () => go(1), " ": video ? space : undefined };
       const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
       if (!action) return;
       e.preventDefault();
@@ -74,58 +97,63 @@ export function Preview({ title, tools, files, id, selected, onShow, onToggle, o
   });
 
   if (!file) return null;
-  const spine = (f: TeraboxFileInfo): SpineItem => ({
-    id: f.fs_id,
-    name: f.name,
-    size: f.size ?? 0,
-    thumb: f.thumb ?? undefined,
-    state: selected.has(f.fs_id) ? "on" : "off",
-    note: "",
-  });
   const download = () => {
     setFullscreen(null, false);
     onDownload(file);
   };
-  const style = downloadStyle(player);
+  const act = (action: ErrorAction) => {
+    if (action === "download") return download();
+    if (action === "password") return player.password();
+    onShow(null);
+    setTimeout(() => {
+      const field = document.querySelector<HTMLInputElement>('[aria-label="TeraBox link"]');
+      field?.focus();
+      field?.select();
+    });
+  };
+  const style = video ? downloadStyle(player) : { primary: true, disabled: false };
 
   return (
-    <>
-      <Header title={title} onBack={() => onShow(null)}>{tools}</Header>
-      <div className="flex min-h-0 flex-1">
-        <ShelfStage
-          before={files.slice(Math.max(0, index - 14), index).map(spine)}
-          after={files.slice(index + 1, index + 15).map(spine)}
-          heading={
-            <>
-              <h2 className="t-file truncate select-text" title={file.name}>{file.name}</h2>
-              <p className="t2 num">{LABEL[kindOf(file)]}, {formatSize(file.size ?? 0)}</p>
-            </>
-          }
-          rootProps={video ? {
-            ref: player.stage,
-            role: "group",
-            "aria-label": `Video player, ${file.name}`,
-            className: `stage ${open ? "playing" : ""} ${idle ? "idle" : ""}`,
-            ...guard,
-          } : undefined}
-          box={open ? openBox(player.ratio, compact) : undefined}
-          foot={open ? <PlayerBar player={player} full={full} onDownload={download} /> : undefined}
-        >
-          {video ? <PlayerPicture player={player} file={file} /> : <Thumb key={file.fs_id} file={file} className="absolute inset-0 !absolute" iconSize={64} />}
-        </ShelfStage>
-        <div className="flex w-[348px] flex-none flex-col gap-3 p-[var(--pad)] max-[999px]:w-[272px]">
-          <div className="-ml-2.5 flex items-center gap-1">
-            <Tick state={selected.has(id)} label={`Select ${file.name}`} onChange={() => onToggle(id)} />
-            <span aria-hidden>Selected</span>
-          </div>
-          <button className={`btn ${style.primary ? "primary" : "secondary"}`} data-focus="download" disabled={style.disabled} onClick={download}>Download only this</button>
-          <div className="mt-auto flex items-center justify-between">
-            <button className="ib" aria-label="Previous" title="Previous" disabled={index === 0} onClick={() => go(-1)}><ChevronLeft size={20} aria-hidden /></button>
-            <span className="num" aria-live="polite">{index + 1} of {files.length}</span>
-            <button className="ib" aria-label="Next" title="Next" disabled={index === files.length - 1} onClick={() => go(1)}><ChevronRight size={20} aria-hidden /></button>
-          </div>
+    <div className="pre" role="group" aria-label={`Preview, ${file.name}`}>
+      <header>
+        <button ref={close} type="button" className="ib" aria-label="Close preview" title="Close preview" onClick={() => onShow(null)}>
+          <X size={20} aria-hidden />
+        </button>
+        <div className="min-w-0">
+          <b className="block"><Name name={file.name} /></b>
+          <p className="sm t2">{LABEL[kind]}, {formatSize(file.size ?? 0)}</p>
         </div>
+        <span className="t2 ml-auto whitespace-nowrap" aria-live="polite">{index + 1} of {files.length}</span>
+        <Check state={selected.has(id)} name={`Select ${file.name}`} text="Selected" onChange={() => onToggle(id)} />
+        <button type="button" className={`btn ${style.primary ? "p" : "s"}`} data-focus="download" disabled={style.disabled} onClick={download}>Download</button>
+      </header>
+      <div
+        ref={player.stage}
+        tabIndex={-1}
+        className={`shell ${idle ? "idle" : ""}`}
+        role={video ? "group" : undefined}
+        aria-label={video ? `Video player, ${file.name}` : undefined}
+        {...(video ? guard : {})}
+      >
+        <div className="stage">
+          {video ? (
+            <PlayerPicture player={player} file={file} onAction={act} />
+          ) : kind === "photo" ? (
+            <Picture key={file.fs_id} file={file} className="media" lazy={false} />
+          ) : (
+            <div className="mid h-full">
+              <div className="state">
+                <File aria-hidden />
+                <h1>No preview for this file</h1>
+                <p className="t2">Download it to open it.</p>
+              </div>
+            </div>
+          )}
+          <button type="button" className="nav l" aria-label="Previous" title="Previous" disabled={index === 0} onClick={() => go(-1)}><ChevronLeft aria-hidden /></button>
+          <button type="button" className="nav r" aria-label="Next" title="Next" disabled={index === files.length - 1} onClick={() => go(1)}><ChevronRight aria-hidden /></button>
+        </div>
+        {video && open && <PlayerBar player={player} full={full} onDownload={download} />}
       </div>
-    </>
+    </div>
   );
 }

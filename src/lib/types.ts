@@ -18,7 +18,9 @@ export type ShareErrorCode =
   | "expired"
   | "invalid_url"
   | "login_required"
-  | "network";
+  | "network"
+  | "busy"
+  | "too_large";
 
 export interface TeraboxInfo {
   ok: boolean;

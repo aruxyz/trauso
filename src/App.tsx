@@ -4,20 +4,20 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
-import { Settings } from "lucide-react";
+import { Download, Folder, Settings, X } from "lucide-react";
 import { BrowseScreen } from "./features/browse-screen";
-import { DownloadsScreen, summary } from "./features/downloads-screen";
+import { DownloadsScreen } from "./features/downloads-screen";
+import { errorCopy } from "./features/errors";
 import { LinkField } from "./features/link-field";
 import { PlayerContext } from "./features/player-context";
 import { SettingsPanel } from "./features/settings-panel";
-import { useCompact } from "./features/shelf";
 import { SignInDialog } from "./features/sign-in-dialog";
 import { StartScreen, type ShareProblem } from "./features/start-screen";
 import { TitleBar } from "./features/title-bar";
-import { isRunning, useDownloadQueue } from "./features/use-download-queue";
+import { isRunning, needsPassword, useDownloadQueue } from "./features/use-download-queue";
 import { useTeraboxAccount } from "./features/use-terabox-account";
 import { getTeraboxInfo, setBandwidthLimit, stopAria2 } from "./lib/api";
-import { plural, safeFolderParts } from "./lib/files";
+import { plural } from "./lib/files";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type AppSettings } from "./lib/settings";
 import type { TeraboxFileInfo, TeraboxInfo } from "./lib/types";
 
@@ -32,18 +32,15 @@ export default function App() {
   const [problem, setProblem] = useState<ShareProblem | null>(null);
   const [share, setShare] = useState<TeraboxInfo | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  /** The share last sent to the queue, so Back on the download screen can return to it. */
-  const [last, setLast] = useState<{ share: TeraboxInfo; selected: Set<string> } | null>(null);
-  /** The share read most recently, sent or not. Back returns to this one. */
-  const [seen, setSeen] = useState<{ share: TeraboxInfo; selected: Set<string> } | null>(null);
-  useEffect(() => {
-    if (share) setSeen({ share, selected });
-  }, [share, selected]);
-  const compact = useCompact();
   const request = useRef(0);
+  /** Link opened from Downloads for its password; its failed files restart once it opens. */
+  const reopening = useRef("");
 
   const downloads = useDownloadQueue(settings.maxConcurrent);
   const { queue } = downloads;
+  const [tab, setTab] = useState<"files" | "downloads">(() => (queue.length ? "downloads" : "files"));
+  /** Goes up each time a download starts. */
+  const [sent, setSent] = useState(0);
   const account = useTeraboxAccount();
   /** A download pressed while signed out, kept until the sign-in succeeds. */
   const [pending, setPending] = useState<{ share: TeraboxInfo; files: TeraboxFileInfo[] } | null>(null);
@@ -118,30 +115,37 @@ export default function App() {
     async (password?: string) => {
       const mine = ++request.current;
       setReading(true);
+      setTab("files");
+      setSettingsOpen(false);
       if (!password) setProblem(null);
       try {
         const info = await getTeraboxInfo(url.trim(), password);
         if (mine !== request.current) return;
         if (info.ok) {
           const list = info.list.filter((f) => !f.is_dir);
-          // The link is kept so the player can reopen its password screen.
+          // The link is kept so the player and Downloads can reopen its password screen.
           setShare({ ...info, list, link: url.trim() });
           setSelected(new Set(list.map((f) => f.fs_id)));
           setUrl("");
           setProblem(null);
+          if (reopening.current === url.trim() && queue.some((i) => i.link === url.trim() && needsPassword(i))) {
+            downloads.reopen(url.trim(), { shareid: info.shareid, uk: info.uk, sign: info.sign, timestamp: info.timestamp, share_key: info.share_key, mode: settings.downloadMode });
+            setSent((n) => n + 1);
+            setTab("downloads");
+          }
+          reopening.current = "";
         } else {
-          setShare(null);
+          // Whatever was already open stays open until another link works.
           setProblem({ code: info.error_code, message: info.error_message || "Unknown answer from TeraBox" });
         }
       } catch (e) {
         if (mine !== request.current) return;
-        setShare(null);
         setProblem({ message: String(e) });
       } finally {
         if (mine === request.current) setReading(false);
       }
     },
-    [url],
+    [url, queue, downloads.reopen, settings.downloadMode],
   );
 
   const cancelRead = () => {
@@ -155,11 +159,18 @@ export default function App() {
       files,
       { shareid: share.shareid, uk: share.uk, sign: share.sign, timestamp: share.timestamp, share_key: share.share_key, mode: settings.downloadMode },
       saveFolder,
+      share.link,
     );
-    setLast({ share, selected });
-    setShare(null);
-    setUrl("");
+    setSent((n) => n + 1);
+    setTab("downloads");
   };
+
+  // The tile or button that started it is off screen now.
+  useEffect(() => {
+    if (!sent) return;
+    const frame = requestAnimationFrame(() => document.getElementById("t-downloads")?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [sent]);
 
   const download = (files: TeraboxFileInfo[]) => {
     if (!share) return;
@@ -182,7 +193,7 @@ export default function App() {
     params: { shareid: share.shareid, uk: share.uk, sign: share.sign, timestamp: share.timestamp, share_key: share.share_key, mode: settings.downloadMode },
     account,
     reading,
-    away: settingsOpen,
+    away: settingsOpen || tab !== "files",
     onPassword: () => {
       setUrl(share.link ?? "");
       setShare(null);
@@ -190,27 +201,42 @@ export default function App() {
     },
   };
 
-  const showDownloads = !share && !reading && !problem && queue.length > 0;
-  const showStart = !share && !showDownloads;
-
-  const tools = (
-    <>
-      {share && queue.length > 0 && (
-        <button className="btn quiet" onClick={() => { setShare(null); setUrl(""); }}>{summary(queue, compact)}</button>
-      )}
-      <LinkField
-        value={url}
-        onChange={setUrl}
-        onSubmit={() => read()}
-        onCancel={cancelRead}
-        reading={reading}
-        placeholder={compact ? "Paste another link" : "Paste another TeraBox link"}
-        className="w-[430px] flex-none max-[999px]:w-[330px]"
-      />
-      <button className="ib" aria-label="Settings" title="Settings" onClick={() => setSettingsOpen(true)}>
-        <Settings size={20} aria-hidden />
-      </button>
-    </>
+  // A second link that needs a password or a sign-in takes the screen, with a way back to the open share.
+  const step = !!share && (problem?.code === "password_required" || problem?.code === "wrong_password" || problem?.code === "login_required");
+  const onStart = tab === "files" && (!share || step);
+  const failedLink = share && !step && !reading ? problem : null;
+  const forgetLink = () => {
+    cancelRead();
+    reopening.current = "";
+    setProblem(null);
+    setUrl("");
+  };
+  const askPassword = (link: string) => {
+    cancelRead();
+    reopening.current = link;
+    setUrl(link);
+    setProblem({ code: "password_required", message: "" });
+    setTab("files");
+  };
+  const unfinished = queue.filter((item) => item.status !== "completed").length;
+  const open = (next: "files" | "downloads") => {
+    setTab(next);
+    setSettingsOpen(false);
+  };
+  const tabButton = (name: "files" | "downloads", label: string, Icon: typeof Folder, count?: number) => (
+    <button
+      type="button"
+      role="tab"
+      id={`t-${name}`}
+      aria-selected={!settingsOpen && tab === name}
+      aria-controls={!settingsOpen && tab === name ? `p-${name}` : undefined}
+      tabIndex={tab === name ? 0 : -1}
+      onClick={() => open(name)}
+    >
+      <Icon size={20} aria-hidden />
+      {label}
+      {!!count && <span className="n" aria-label={`, ${count} not finished`}>{count}</span>}
+    </button>
   );
 
   return (
@@ -218,9 +244,92 @@ export default function App() {
       <TitleBar />
 
       <main data-page className="flex min-h-0 flex-1 flex-col">
-        {/* Hidden, not unmounted, so the open folder survives a visit to Settings. */}
-        <div className={settingsOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"} data-away={settingsOpen || undefined}>
-          {showStart ? (
+        <nav className="bar" aria-label="Main" data-under>
+          <div
+            className="tabs"
+            role="tablist"
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              const next = tab === "files" ? "downloads" : "files";
+              open(next);
+              document.getElementById(`t-${next}`)?.focus();
+            }}
+          >
+            {tabButton("files", "Files", Folder)}
+            {tabButton("downloads", "Downloads", Download, unfinished)}
+          </div>
+          {!onStart && (
+            <LinkField
+              value={url}
+              onChange={(value) => {
+                setUrl(value);
+                setProblem(null);
+              }}
+              onSubmit={() => read()}
+              onCancel={cancelRead}
+              reading={reading}
+              failed={!!failedLink}
+              placeholder="Paste another link"
+            />
+          )}
+          <button
+            type="button"
+            className={`ib ${onStart ? "alone" : ""}`}
+            aria-label="Settings"
+            title="Settings"
+            aria-pressed={settingsOpen}
+            onClick={() => setSettingsOpen(!settingsOpen)}
+          >
+            <Settings size={20} aria-hidden />
+          </button>
+        </nav>
+
+        {failedLink && (
+          <div className="linkerr" data-under>
+            <p id="link-message" role="alert">
+              <b className="red">{errorCopy(failedLink.code).title}</b> <span className="t2">{errorCopy(failedLink.code).body}</span>
+            </p>
+            <button type="button" className="ib" aria-label="Dismiss" title="Dismiss" onClick={() => setProblem(null)}>
+              <X size={18} aria-hidden />
+            </button>
+          </div>
+        )}
+
+        {/* Hidden, not unmounted, so the open folder survives a visit elsewhere. */}
+        <div
+          role="tabpanel"
+          id="p-files"
+          aria-labelledby="t-files"
+          className={!settingsOpen && tab === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+          data-away={settingsOpen || tab !== "files" || undefined}
+        >
+          {share && (
+            <div className={step ? "hidden" : "contents"} data-away={step || undefined}>
+            <PlayerContext.Provider value={player}>
+              <BrowseScreen
+                key={`${share.shareid}-${share.uk}`}
+                title={share.title || "Shared files"}
+                files={share.list}
+                selected={selected}
+                onSelectedChange={(next) => {
+                  setSelected(next);
+                  setPending(null);
+                }}
+                onDownload={download}
+                saveFolder={saveFolder}
+                onSaveFolder={(downloadDir) => changeSettings({ downloadDir })}
+                onNewLink={() => {
+                  setShare(null);
+                  setProblem(null);
+                  setUrl("");
+                }}
+                reading={reading}
+                sent={sent}
+              />
+            </PlayerContext.Provider>
+            </div>
+          )}
+          {(!share || step) && (
             <StartScreen
               url={url}
               onUrlChange={(value) => {
@@ -229,41 +338,20 @@ export default function App() {
               }}
               onRead={read}
               onCancel={cancelRead}
-              onSettings={() => setSettingsOpen(true)}
               onSignIn={account.signIn}
               signingIn={account.waiting}
               signInError={account.error}
               reading={reading}
               problem={problem}
-            />
-          ) : share ? (
-            <PlayerContext.Provider value={player}>
-            <BrowseScreen
-              key={`${share.shareid}-${share.uk}`}
-              title={share.title || "Shared files"}
-              files={share.list}
-              selected={selected}
-              onSelectedChange={(next) => {
-                setSelected(next);
-                setPending(null);
-              }}
-              onDownload={download}
-              saveFolder={saveFolder}
-              onSaveFolder={(downloadDir) => changeSettings({ downloadDir })}
-              tools={tools}
-            />
-            </PlayerContext.Provider>
-          ) : (
-            <DownloadsScreen
-              downloads={downloads}
-              account={account}
-              title={last?.share.title || safeFolderParts(queue[0].file.path)[0] || "Downloads"}
-              onBack={seen ? () => { setShare(seen.share); setSelected(seen.selected); } : undefined}
-              tools={tools}
-              oneAtATime={settings.maxConcurrent === 1}
+              onBack={share ? forgetLink : undefined}
             />
           )}
         </div>
+        {!settingsOpen && tab === "downloads" && (
+          <div role="tabpanel" id="p-downloads" aria-labelledby="t-downloads" className="flex min-h-0 flex-1 flex-col">
+            <DownloadsScreen downloads={downloads} account={account} onFiles={() => open("files")} onPassword={askPassword} />
+          </div>
+        )}
         {settingsOpen && (
           <SettingsPanel
             settings={settings}

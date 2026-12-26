@@ -278,6 +278,7 @@ pub fn run() {
         get_download_link,
         terabox::stream::prepare_stream,
         terabox::stream::release_stream,
+        terabox::stream::stream_error,
         terabox_account,
         terabox_login,
         terabox_logout,

@@ -1,10 +1,11 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Folder, Play, Search } from "lucide-react";
-import { Name, Thumb, Tick } from "./media";
-import { Header, Layers, shortPath, useEscape, useFileView, ViewSwitch, type View } from "./parts";
+import { ChevronDown, ChevronRight, Download, FolderOpen, LayoutGrid, List, Search, SearchX, X } from "lucide-react";
+import { bento, columns, fit, rowHeight, type Slot } from "./bento";
+import { Check, FolderIcon, Name, Picture, Thumb } from "./media";
+import { shortPath, State, useEscape } from "./parts";
 import { Preview } from "./preview";
-import { FEW, FolderStrip, Shelf, useCompact, useWidth, type SpineItem } from "./shelf";
+import { useWidth } from "./use-width";
 import { formatSize, kindOf, plural, safeFolderParts, type Kind } from "../lib/files";
 import type { TeraboxFileInfo } from "../lib/types";
 
@@ -16,16 +17,19 @@ interface BrowseScreenProps {
   onDownload: (files: TeraboxFileInfo[]) => void;
   saveFolder: string;
   onSaveFolder: (folder: string) => void;
-  /** Link field, running downloads and Settings. */
-  tools: React.ReactNode;
+  onNewLink: () => void;
+  /** Another link is being read. */
+  reading: boolean;
+  /** Goes up each time a download starts; an open preview then makes way. */
+  sent: number;
 }
 
 type Filter = "all" | Kind;
 type Sort = "name" | "type" | "size";
+type Tri = boolean | "some";
 
 const FILTERS: [Filter, string][] = [["all", "All"], ["photo", "Photos"], ["video", "Videos"], ["other", "Other"]];
 const TYPE_NAME: Record<Kind, string> = { photo: "Photo", video: "Video", other: "File" };
-const LOOSE = "Loose files";
 const total = (files: TeraboxFileInfo[]) => files.reduce((sum, f) => sum + (f.size ?? 0), 0);
 const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { numeric: true });
 const COMPARE: Record<Sort, (a: TeraboxFileInfo, b: TeraboxFileInfo) => number> = {
@@ -33,236 +37,345 @@ const COMPARE: Record<Sort, (a: TeraboxFileInfo, b: TeraboxFileInfo) => number> 
   type: (a, b) => kindOf(a).localeCompare(kindOf(b)) || byName(a, b),
   size: (a, b) => (b.size ?? 0) - (a.size ?? 0),
 };
+const SEPARATOR = "/";
+
+const area = (slot: Slot) => `${slot.r + 1} / ${slot.c + 1} / span ${slot.h} / span ${slot.w}`;
 
 export function BrowseScreen(props: BrowseScreenProps) {
-  const { files, selected, tools } = props;
-  const compact = useCompact();
-  const [listRef, , listHeight] = useWidth<HTMLDivElement>();
-  const [view, setView] = useState<View>("shelf");
+  const { files, selected, sent } = props;
+  const [scrollRef, width, height] = useWidth<HTMLDivElement>();
+  const [view, setView] = useState<"grid" | "list">("grid");
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<Sort>("name");
-  const [openFolder, setOpenFolder] = useState<string | null>(null);
+  const [dir, setDir] = useState("");
   const [preview, setPreview] = useState<{ id: string; ids: string[] } | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const page = useRef<HTMLDivElement>(null);
+  const anchor = useRef<string | null>(null);
+  const shift = useRef(false);
 
+  const placed = useMemo(() => files.map((file) => ({ file, dir: safeFolderParts(file.path).join(SEPARATOR) })), [files]);
+  const inside = useMemo(() => placed.filter((p) => !dir || p.dir === dir || p.dir.startsWith(dir + SEPARATOR)), [placed, dir]);
+  const scope = useMemo(() => inside.map((p) => p.file), [inside]);
+
+  // Searching and filtering look through this folder and everything in it.
+  const q = query.trim().toLowerCase();
+  const flat = !!q || filter !== "all";
+  const shown = useMemo(
+    () =>
+      inside
+        .filter((p) => (flat ? (filter === "all" || kindOf(p.file) === filter) && p.file.name.toLowerCase().includes(q) : p.dir === dir))
+        .map((p) => p.file)
+        .sort(COMPARE[sort]),
+    [inside, flat, filter, q, dir, sort],
+  );
   const folders = useMemo(() => {
     const map = new Map<string, TeraboxFileInfo[]>();
-    for (const file of files) {
-      const name = safeFolderParts(file.path).join("\\") || LOOSE;
+    if (flat) return [];
+    for (const p of inside) {
+      if (p.dir === dir) continue;
+      const name = p.dir.slice(dir ? dir.length + 1 : 0).split(SEPARATOR)[0];
       const list = map.get(name);
-      if (list) list.push(file);
-      else map.set(name, [file]);
+      if (list) list.push(p.file);
+      else map.set(name, [p.file]);
     }
-    return [...map].sort(([a], [b]) => (a === LOOSE ? 1 : b === LOOSE ? -1 : byName({ name: a }, { name: b })));
-  }, [files]);
-
-  // One folder needs no shelves of folders: go straight to its pictures.
-  const single = folders.length <= 1;
-  const current = single ? folders[0] : folders.find(([name]) => name === openFolder);
-  const scope = current ? current[1] : files;
-  const inFolder = current !== undefined;
-
-  const matches = useMemo(() => {
-    const q = view === "names" ? query.trim().toLowerCase() : "";
-    return (list: TeraboxFileInfo[]) =>
-      list.filter((f) => (filter === "all" || kindOf(f) === filter) && (!q || f.name.toLowerCase().includes(q)));
-  }, [filter, query, view]);
-  const shown = useMemo(() => [...matches(scope)].sort(COMPARE[view === "names" ? sort : "name"]), [matches, scope, sort, view]);
-
-  const filters = FILTERS.map(([key, label]) => {
-    const count = key === "all" ? scope.length : scope.filter((f) => kindOf(f) === key).length;
-    return { key, count, text: `${label} ${count}` };
-  }).filter((f) => f.key === "all" || f.key === filter || f.count > 0);
+    return [...map]
+      .map(([name, list]) => ({ name, path: dir ? dir + SEPARATOR + name : name, files: list }))
+      .sort(byName);
+  }, [inside, dir, flat]);
 
   const chosen = useMemo(() => files.filter((f) => selected.has(f.fs_id)), [files, selected]);
-  const ticked = (list: TeraboxFileInfo[]) => {
+  const ticked = (list: TeraboxFileInfo[]): Tri => {
     const n = list.reduce((s, f) => s + (selected.has(f.fs_id) ? 1 : 0), 0);
-    return n === 0 ? false : n === list.length ? true : ("some" as const);
+    return n === 0 ? false : n === list.length ? true : "some";
   };
-  const toggleAll = (list: TeraboxFileInfo[]) => {
-    const next = new Set(selected);
-    const all = ticked(list) === true;
-    for (const f of list) all ? next.delete(f.fs_id) : next.add(f.fs_id);
-    props.onSelectedChange(next);
-  };
+  const everything = flat ? shown : scope;
 
   // Stable callbacks, so one tick redraws one tile.
-  const latest = useRef({ props, shown, folders });
-  latest.current = { props, shown, folders };
-  const toggle = useCallback((id: string) => {
+  const latest = useRef({ props, shown, folders, preview });
+  latest.current = { props, shown, folders, preview };
+  const change = useCallback((list: TeraboxFileInfo[], on: boolean) => {
     const { selected: before, onSelectedChange } = latest.current.props;
     const next = new Set(before);
-    if (!next.delete(id)) next.add(id);
+    for (const f of list) on ? next.add(f.fs_id) : next.delete(f.fs_id);
     onSelectedChange(next);
   }, []);
-  const { top, remember } = useFileView(preview !== null);
+  const toggle = useCallback((id: string) => {
+    const { shown: list, props: now } = latest.current;
+    const on = !now.selected.has(id);
+    const to = list.findIndex((f) => f.fs_id === id);
+    const from = shift.current ? list.findIndex((f) => f.fs_id === anchor.current) : -1;
+    anchor.current = id;
+    if (from >= 0 && to >= 0) change(list.slice(Math.min(from, to), Math.max(from, to) + 1), on);
+    else {
+      const next = new Set(now.selected);
+      if (on) next.add(id);
+      else next.delete(id);
+      now.onSelectedChange(next);
+    }
+  }, [change]);
+  const toggleFolder = useCallback((path: string) => {
+    const folder = latest.current.folders.find((f) => f.path === path);
+    if (!folder) return;
+    const { selected: now } = latest.current.props;
+    change(folder.files, !folder.files.every((f) => now.has(f.fs_id)));
+  }, [change]);
   const look = useCallback((id: string) => {
-    remember();
-    setPreview({ id, ids: latest.current.shown.map((f) => f.fs_id) });
-  }, [remember]);
-  const lookInShelf = useCallback((id: string) => {
-    const list = latest.current.folders.find(([, items]) => items.some((f) => f.fs_id === id))?.[1] ?? [];
-    remember();
-    setPreview({ id, ids: [...list].sort(byName).map((f) => f.fs_id) });
-  }, [remember]);
-  const leaveFolder = useCallback(() => setOpenFolder(null), []);
-  useEscape(useCallback(() => !single && !preview && setOpenFolder(null), [single, preview]));
+    const list = latest.current.shown;
+    setPreview({ id, ids: list.map((f) => f.fs_id) });
+  }, []);
 
-  const spineOf = (f: TeraboxFileInfo): SpineItem => ({
-    id: f.fs_id,
-    name: f.name,
-    size: f.size ?? 0,
-    thumb: f.thumb ?? undefined,
-    file: f,
-    state: selected.has(f.fs_id) ? "on" : "off",
-    note: selected.has(f.fs_id) ? "selected" : "not selected",
+  // Before paint: the preview has to be gone when the Downloads tab takes the focus.
+  useLayoutEffect(() => setPreview(null), [sent]);
+
+  // Opening a folder removes the tile that had focus.
+  useEffect(() => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    page.current?.querySelector<HTMLElement>(".scroll button")?.focus({ preventScroll: true });
+  }, [dir]);
+
+  useEscape(() => {
+    if (preview || document.querySelector("[data-away]")) return;
+    if (query) setQuery("");
+    else if (dir) setDir(dir.split(SEPARATOR).slice(0, -1).join(SEPARATOR));
+  });
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || latest.current.preview || document.querySelector("dialog[open], [data-away]")) return;
+      const key = e.key.toLowerCase();
+      if (key === "f") {
+        e.preventDefault();
+        search.current?.focus();
+        search.current?.select();
+      } else if (key === "a" && !(e.target as HTMLElement).matches("input:not([type=checkbox]), textarea")) {
+        e.preventDefault();
+        change(everything, true);
+      }
+    };
+    window.addEventListener("keydown", down);
+    return () => window.removeEventListener("keydown", down);
   });
 
-  const fileView = () => {
-    if (!preview) return null;
-    const byId = new Map(files.map((f) => [f.fs_id, f]));
-    return (
-      <Preview
-        title={inFolder && !single ? current[0] : props.title}
-        tools={tools}
-        files={preview.ids.map((id) => byId.get(id)!)}
-        id={preview.id}
-        selected={selected}
-        onShow={(id) => setPreview(id ? { ...preview, id } : null)}
-        onToggle={toggle}
-        onDownload={(file) => {
-          setPreview(null);
-          props.onDownload([file]);
-        }}
-      />
-    );
-  };
-
   const pickFolder = async () => {
-    const dir = await open({ directory: true, defaultPath: props.saveFolder });
-    if (typeof dir === "string") props.onSaveFolder(dir);
+    const picked = await open({ directory: true, defaultPath: props.saveFolder });
+    if (typeof picked === "string") props.onSaveFolder(picked);
   };
 
-  // Few files: the shelves share the height of the list instead of hugging its top.
-  const few = files.length <= FEW;
-  const rowCount = folders.filter(([, list]) => matches(list).length).length;
-  const rowHeight = few ? Math.max(compact ? 160 : 200, Math.floor(listHeight / Math.max(1, rowCount)) - 16) : compact ? 87 : 120;
+  const byId = useMemo(() => new Map(files.map((f) => [f.fs_id, f])), [files]);
+  const { cols, slots, row } = useMemo(
+    () => (view === "grid" ? fit([...folders.map(() => "folder" as const), ...shown.map((f) => (f.thumb ? kindOf(f) : "other"))], width, height) : { cols: columns(width), slots: [] as Slot[], row: 0 }),
+    [view, folders, shown, width, height],
+  );
 
-  const empty = <p className="t2 p-[var(--pad)]">{files.length === 0 ? "This folder is empty." : "No file matches."}</p>;
+  const filters = FILTERS.map(([key, label]) => ({ key, label, count: key === "all" ? scope.length : scope.filter((f) => kindOf(f) === key).length }))
+    .filter((f) => f.key === "all" || f.key === filter || f.count > 0);
+  const parts = dir ? dir.split(SEPARATOR) : [];
+  const keepShift = (e: MouseEvent) => {
+    shift.current = e.shiftKey;
+  };
+
+  if (props.reading) {
+    const base = columns(width);
+    const skeleton = bento(Array<"photo">(width > 1600 ? 64 : 32).fill("photo"), base);
+    return (
+      <div className="page">
+        <div className="head min-h-[56px]" role="status">
+          <span className="spin" />
+          <span className="grow">
+            <b className="font-semibold">Reading the link</b> <span className="t2">This can take a few seconds.</span>
+          </span>
+        </div>
+        <div ref={scrollRef} className="scroll !overflow-hidden" aria-hidden>
+          {width > 0 && (
+            <div className="bento" style={{ "--c": base, "--row": `${rowHeight(width, base)}px` } as React.CSSProperties}>
+              {skeleton.map((slot, i) => (
+                <div key={i} className="cell sk" style={{ gridArea: area(slot) }}><i /></div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const empty = !shown.length && !folders.length;
 
   return (
-    <div className="browse contents">
-    <Layers top={top} over={fileView()}>
-      <Header title={inFolder && !single ? current[0] : props.title} onBack={inFolder && !single ? leaveFolder : undefined}>{tools}</Header>
+    <div ref={page} className="page" onClickCapture={keepShift}>
+      {/* Inert while the preview covers it. */}
+      <div className="contents" data-under>
+      <div className="head">
+        <h1 className="crumb">
+          {[props.title, ...parts].map((name, i, all) =>
+            i === all.length - 1 ? (
+              <span key={i} aria-current="page" title={name}>{name}</span>
+            ) : (
+              <span key={i} className="contents">
+                <button type="button" title={name} onClick={() => setDir(parts.slice(0, i).join(SEPARATOR))}>{name}</button>
+                <ChevronRight aria-hidden className="flex-none" />
+              </span>
+            ),
+          )}
+        </h1>
+        <label className="field">
+          <Search aria-hidden className="t2 flex-none" />
+          <input ref={search} type="search" aria-label="Search files" placeholder="Search files" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {query && (
+            <button type="button" className="ib !h-9 !w-9" aria-label="Clear search" title="Clear search" onClick={() => setQuery("")}>
+              <X aria-hidden />
+            </button>
+          )}
+        </label>
+      </div>
 
-      {inFolder && !single && (
-        <div className="flex-none px-[var(--pad)] pb-1">
-          <FolderStrip
-            folders={folders.map(([name, list]) => ({ name, items: list.map(spineOf) }))}
-            height={compact ? 24 : 32}
-            active={current[0]}
-            onOpen={setOpenFolder}
-            detail={(f) => String(f.items.length)}
-          />
+      <div className="tools">
+        <Check state={ticked(everything)} text="Select all" disabled={!everything.length} onChange={() => change(everything, ticked(everything) !== true)} />
+        <div className="seg" role="group" aria-label="Show">
+          {filters.map(({ key, label, count }) => (
+            <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+              {label} <span className="sm">{count}</span>
+            </button>
+          ))}
+        </div>
+        <span className="sel">
+          <select aria-label="Sort by" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+            <option value="name">Name</option>
+            <option value="type">Type</option>
+            <option value="size">Size</option>
+          </select>
+          <ChevronDown aria-hidden />
+        </span>
+        <div className="view" role="group" aria-label="View">
+          <button type="button" className="ib" aria-label="Grid" title="Grid" aria-pressed={view === "grid"} onClick={() => setView("grid")}><LayoutGrid aria-hidden /></button>
+          <button type="button" className="ib" aria-label="List" title="List" aria-pressed={view === "list"} onClick={() => setView("list")}><List aria-hidden /></button>
+        </div>
+      </div>
+
+      {empty ? (
+        scope.length ? (
+          <State icon={<SearchX aria-hidden />} title="No files match" text="Try another name or show all files.">
+            <button type="button" className="btn s" onClick={() => { setQuery(""); setFilter("all"); }}>Show all files</button>
+          </State>
+        ) : (
+          <State icon={<FolderOpen aria-hidden />} title="This folder is empty" text="There is nothing to download here.">
+            <button type="button" className="btn s" onClick={props.onNewLink}>Paste another link</button>
+          </State>
+        )
+      ) : (
+        <div ref={scrollRef} className="scroll">
+          {view === "grid" ? (
+            width > 0 && (
+              <ul className="bento" aria-label="Files" style={{ "--c": cols, "--row": `${row}px` } as React.CSSProperties}>
+                {folders.map((folder, i) => (
+                  <FolderCell key={folder.path} folder={folder} state={ticked(folder.files)} area={area(slots[i])} onToggle={toggleFolder} onOpen={setDir} />
+                ))}
+                {shown.map((file, i) => {
+                  const slot = slots[folders.length + i];
+                  return (
+                    <FileCell
+                      key={file.fs_id}
+                      file={file}
+                      on={selected.has(file.fs_id)}
+                      area={area(slot)}
+                      big={slot.w * slot.h === 4}
+                      onToggle={toggle}
+                      onOpen={look}
+                    />
+                  );
+                })}
+              </ul>
+            )
+          ) : (
+            <div className="card list">
+              <div className="cols" aria-hidden="true">
+                <span /><span /><span>Name</span><span>Type</span><span className="r">Size</span>
+              </div>
+              <ul className="rows" aria-label="Files">
+                {folders.map((folder) => {
+                  const state = ticked(folder.files);
+                  return (
+                    <li key={folder.path} className={`row ${state === true ? "on" : ""}`}>
+                      <Check state={state} name={`Select folder ${folder.name}`} onChange={() => toggleFolder(folder.path)} />
+                      <span className="grid place-items-center"><FolderIcon /></span>
+                      <button type="button" className="open" aria-label={`Open folder ${folder.name}, ${plural(folder.files.length, "file")}`} onClick={() => setDir(folder.path)}>
+                        <Name name={folder.name} />
+                      </button>
+                      <span className="t2">{plural(folder.files.length, "file")}</span>
+                      <span className="r">{formatSize(total(folder.files))}</span>
+                    </li>
+                  );
+                })}
+                {shown.map((file) => (
+                  <FileRow key={file.fs_id} file={file} on={selected.has(file.fs_id)} onToggle={toggle} onOpen={look} />
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
-      <div className="flex min-h-[52px] flex-none flex-wrap items-center gap-x-3 gap-y-1 px-[var(--pad)] py-1">
-        <div className="-ml-2.5">
-          <Tick state={ticked(matches(scope))} label={`Select all ${matches(scope).length} files`} onChange={() => toggleAll(matches(scope))} />
-        </div>
-        {compact && inFolder && view === "names" ? (
-          <select className="select !w-auto" aria-label="Show" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
-            {filters.map(({ key, text }) => <option key={key} value={key}>{text}</option>)}
-          </select>
-        ) : (
-          <div className="flex gap-1" role="group" aria-label="Show">
-            {filters.map(({ key, text }) => (
-              <button key={key} className="chip max-[999px]:!px-2.5" aria-pressed={filter === key} onClick={() => setFilter(key)}>
-                {text}
-              </button>
-            ))}
+      <div className="foot">
+        <div className="grow">
+          <b aria-live="polite">{chosen.length ? `${plural(chosen.length, "file")} selected, ${formatSize(total(chosen))}` : "Select files to download"}</b>
+          <div className="save sm t2">
+            <span className="trunc" title={props.saveFolder}>Save to {shortPath(props.saveFolder, chosen)}</span>
+            <button type="button" className="btn q" aria-label="Change save folder" onClick={pickFolder}>Change</button>
           </div>
-        )}
-        <div className="ml-auto flex items-center gap-2">
-          {view === "shelf" && !inFolder && <p className="sm t2">Taller = bigger file</p>}
-          {view === "names" && (
-            <>
-              <label className="field !h-11 w-[200px] !gap-2 !rounded-lg !pl-3 max-[999px]:w-[150px]">
-                <Search size={20} aria-hidden className="t2 flex-none" />
-                <input aria-label="Find a name" placeholder="Find a name" value={query} onChange={(e) => setQuery(e.target.value)} />
-              </label>
-              <select className="select !w-auto" aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-                <option value="name">Sort by name</option>
-                <option value="type">Sort by type</option>
-                <option value="size">Sort by size</option>
-              </select>
-            </>
-          )}
-          <ViewSwitch view={view} onChange={setView} />
         </div>
-      </div>
-
-      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto">
-        {view === "names" ? (
-          shown.length === 0 ? empty : (
-            <ul className="border-t border-[var(--line)] px-[var(--pad)]">
-              {shown.map((file) => (
-                <NameRow key={file.fs_id} file={file} on={selected.has(file.fs_id)} onToggle={toggle} onOpen={look} />
-              ))}
-            </ul>
-          )
-        ) : inFolder ? (
-          shown.length === 0 ? empty : (
-            <ul className="grid grid-cols-[repeat(auto-fill,minmax(98px,1fr))] content-start gap-2 px-[var(--pad)] pb-2">
-              {shown.map((file) => (
-                <Tile key={file.fs_id} file={file} on={selected.has(file.fs_id)} onToggle={toggle} onOpen={look} />
-              ))}
-            </ul>
-          )
-        ) : (
-          <div className="px-[var(--pad)]">
-            {matches(files).length === 0 && empty}
-            {folders.map(([name, list]) => {
-              const visible = [...matches(list)].sort(byName);
-              if (!visible.length) return null;
-              return (
-                <section key={name} className="lazy-shelf flex items-end pb-2 pt-1 max-[999px]:pb-0 max-[999px]:pt-3" aria-label={name}>
-                  <div className="flex w-[216px] flex-none items-start max-[999px]:mt-[9px] max-[999px]:w-[158px] max-[999px]:self-start">
-                    <div className="-ml-2.5">
-                      <Tick state={ticked(visible)} label={`Select everything in ${name}`} onChange={() => toggleAll(visible)} />
-                    </div>
-                    <button className="min-w-0 rounded-lg pr-2 text-left hover:bg-[var(--mist)]" title={name} onClick={() => setOpenFolder(name)}>
-                      <span className="t-folder block truncate">{name}</span>
-                      <span className="sm t2 num block truncate">{plural(visible.length, "file")}, {formatSize(total(visible))}</span>
-                    </button>
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <Shelf items={visible.map(spineOf)} label={name} height={rowHeight} fill={few} onOpen={lookInShelf} onToggle={toggle} expand rise />
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      <div className="flex h-[76px] flex-none items-center gap-3 border-t-[3px] border-[var(--ink)] px-[var(--pad)]">
-        <button className="ib -ml-2.5" aria-label="Change save folder" title="Change save folder" onClick={pickFolder}>
-          <Folder size={20} aria-hidden />
-        </button>
-        <div className="mr-auto min-w-0" aria-live="polite">
-          <p className="num truncate font-semibold">{chosen.length ? `${plural(chosen.length, "file")}, ${formatSize(total(chosen))}` : "No files selected"}</p>
-          <p className="sm t2 truncate" title={props.saveFolder}>Saves to {shortPath(props.saveFolder, files)}</p>
-        </div>
-        <button className="btn primary" disabled={!chosen.length} onClick={() => props.onDownload(chosen)}>
-          {chosen.length ? `Download ${plural(chosen.length, "file")}` : "No files selected"}
+        <button type="button" className="btn p big" disabled={!chosen.length} onClick={() => props.onDownload(chosen)}>
+          <Download aria-hidden />
+          Download{chosen.length ? ` (${chosen.length})` : ""}
         </button>
       </div>
-    </Layers>
+
+      </div>
+
+      {preview && (
+        <Preview
+          files={preview.ids.map((id) => byId.get(id)!).filter(Boolean)}
+          id={preview.id}
+          selected={selected}
+          onShow={(id) => setPreview((now) => (id && now ? { ...now, id } : null))}
+          onToggle={toggle}
+          onDownload={(file) => props.onDownload([file])}
+        />
+      )}
     </div>
   );
 }
+
+interface Folder {
+  name: string;
+  path: string;
+  files: TeraboxFileInfo[];
+}
+
+const FolderCell = memo(function FolderCell({ folder, state, area, onToggle, onOpen }: {
+  folder: Folder;
+  state: Tri;
+  area: string;
+  onToggle: (path: string) => void;
+  onOpen: (path: string) => void;
+}) {
+  const count = plural(folder.files.length, "file");
+  return (
+    <li className={`cell fold ${state === true ? "on" : ""}`} style={{ gridArea: area }}>
+      <button type="button" aria-label={`Open folder ${folder.name}, ${count}`} title={folder.name} onClick={() => onOpen(folder.path)}>
+        <span className="four">
+          {/* Files with a picture make the better cover. */}
+          {[...folder.files].sort((a, b) => Number(!a.thumb) - Number(!b.thumb)).slice(0, 4).map((file) => <Picture key={file.fs_id} file={file} />)}
+        </span>
+        <span className="cap">
+          <FolderIcon />
+          <b className="trunc grow">{folder.name}</b>
+          <span className="sm t2">{count}</span>
+        </span>
+      </button>
+      <Check state={state} name={`Select folder ${folder.name}`} onChange={() => onToggle(folder.path)} />
+    </li>
+  );
+});
 
 interface ItemProps {
   file: TeraboxFileInfo;
@@ -271,36 +384,31 @@ interface ItemProps {
   onOpen: (id: string) => void;
 }
 
-const Tile = memo(function Tile({ file, on, onToggle, onOpen }: ItemProps) {
+const FileCell = memo(function FileCell({ file, on, area, big, onToggle, onOpen }: ItemProps & { area: string; big: boolean }) {
   return (
-    <li className="lazy-tile relative min-w-0">
-      <button className="block w-full p-0 text-left" aria-label={`Look at ${file.name}, ${formatSize(file.size ?? 0)}`} title={file.name} onClick={() => onOpen(file.fs_id)}>
-        <Thumb file={file} on={on} className="h-[131px] w-full" iconSize={32} />
-        <Name name={file.name} className="xs mt-1" />
-      </button>
-      <div className="absolute left-0 top-0">
-        <label className="tick"><input type="checkbox" aria-label={`Select ${file.name}`} checked={on} onChange={() => onToggle(file.fs_id)} /></label>
-      </div>
-      {kindOf(file) === "video" && (
-        <span className="xs num pointer-events-none absolute bottom-6 left-1 flex h-5 items-center gap-1 rounded bg-white px-1.5 font-semibold">
-          <Play size={12} aria-hidden />
-          {formatSize(file.size ?? 0)}
+    <li className={`cell ${big ? "big" : ""} ${on ? "on" : ""}`} style={{ gridArea: area }} data-tile={file.fs_id}>
+      <button type="button" aria-label={`Preview ${file.name}, ${formatSize(file.size ?? 0)}`} title={file.name} onClick={() => onOpen(file.fs_id)}>
+        <Thumb file={file} />
+        <span className="cap">
+          <Name name={file.name} className="grow font-medium" />
+          <span className="sm t2">{formatSize(file.size ?? 0)}</span>
         </span>
-      )}
+      </button>
+      <Check state={on} name={`Select ${file.name}`} onChange={() => onToggle(file.fs_id)} />
     </li>
   );
 });
 
-const NameRow = memo(function NameRow({ file, on, onToggle, onOpen }: ItemProps) {
+const FileRow = memo(function FileRow({ file, on, onToggle, onOpen }: ItemProps) {
   return (
-    <li className="lazy-row flex h-[52px] items-center gap-2 border-b border-[var(--line)] hover:bg-[var(--mist)]">
-      <label className="tick -ml-2.5"><input type="checkbox" aria-label={`Select ${file.name}`} checked={on} onChange={() => onToggle(file.fs_id)} /></label>
-      <button className="flex h-full min-w-0 flex-1 items-center gap-3 text-left" onClick={() => onOpen(file.fs_id)}>
-        <Thumb file={file} on={on} className="h-[42px] w-7 flex-none" iconSize={16} />
-        <Name name={file.name} className="flex-1 font-medium" />
-        <span className="t2 sm w-16 flex-none">{TYPE_NAME[kindOf(file)]}</span>
-        <span className="num sm w-20 flex-none text-right">{formatSize(file.size ?? 0)}</span>
+    <li className={`row lazy-row ${on ? "on" : ""}`} data-tile={file.fs_id}>
+      <Check state={on} name={`Select ${file.name}`} onChange={() => onToggle(file.fs_id)} />
+      <Thumb file={file} />
+      <button type="button" className="open" aria-label={`Preview ${file.name}, ${formatSize(file.size ?? 0)}`} onClick={() => onOpen(file.fs_id)}>
+        <Name name={file.name} />
       </button>
+      <span className="t2">{TYPE_NAME[kindOf(file)]}</span>
+      <span className="r">{formatSize(file.size ?? 0)}</span>
     </li>
   );
 });

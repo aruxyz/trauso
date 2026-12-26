@@ -2,7 +2,7 @@
 //! byte ranges and each one is fetched from TeraBox here.
 //! The TeraBox address and cookie never leave Rust. Never log them.
 
-use super::api::USER_AGENT;
+use super::api::{reqwest_code, USER_AGENT};
 use super::{auth, DownloadParams};
 use reqwest::{header, redirect::Policy, Client, Response, StatusCode, Url};
 use serde::Serialize;
@@ -47,9 +47,11 @@ fn client_builder() -> reqwest::ClientBuilder {
         .redirect(Policy::none())
 }
 
-#[derive(Debug, Clone)]
-struct StreamError {
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamError {
+    #[serde(rename = "error_code")]
     code: String,
+    #[serde(rename = "error_message")]
     message: String,
 }
 
@@ -61,8 +63,9 @@ impl StreamError {
         }
     }
 
-    fn network(message: impl Into<String>) -> Self {
-        Self::new("network", message)
+    /// TeraBox answered, but refused or sent something unusable.
+    fn busy(message: impl Into<String>) -> Self {
+        Self::new("busy", message)
     }
 
     fn status(&self) -> u16 {
@@ -78,7 +81,11 @@ impl StreamError {
 impl From<reqwest::Error> for StreamError {
     fn from(e: reqwest::Error) -> Self {
         // The URL carries tokens, so it is dropped from the message.
-        Self::network(format!("Could not reach TeraBox: {}", e.without_url()))
+        let code = reqwest_code(&e);
+        Self::new(
+            code,
+            format!("Could not reach TeraBox: {}", e.without_url()),
+        )
     }
 }
 
@@ -106,6 +113,20 @@ struct Stream {
     params: DownloadParams,
     content_type: &'static str,
     link: tokio::sync::Mutex<Link>,
+    /// When a request for bytes last failed, and why, for `stream_error`.
+    problem: Mutex<Option<(Instant, StreamError)>>,
+}
+
+impl Stream {
+    fn record(&self, error: StreamError) {
+        *self.problem.lock().unwrap() = Some((Instant::now(), error));
+    }
+
+    /// Only a request made after the failure shows that the video recovered.
+    fn recovered(&self, started: Instant) {
+        let mut problem = self.problem.lock().unwrap();
+        problem.take_if(|(failed, _)| *failed <= started);
+    }
 }
 
 struct Slot {
@@ -189,7 +210,7 @@ impl Upstream<'_> {
         start: u64,
         end: u64,
     ) -> Result<Response, StreamError> {
-        let unexpected = || StreamError::network("Unexpected redirect from TeraBox");
+        let unexpected = || StreamError::busy("Unexpected redirect from TeraBox");
         let mut url = Url::parse(url).map_err(|_| unexpected())?;
 
         for _ in 0..MAX_REDIRECTS {
@@ -203,7 +224,7 @@ impl Upstream<'_> {
                 .header(header::RANGE, format!("bytes={start}-{end}"));
             if let Some(cookie) = (self.header)(user, &url) {
                 let mut value = header::HeaderValue::from_str(&cookie)
-                    .map_err(|_| StreamError::network("The TeraBox session could not be used"))?;
+                    .map_err(|_| StreamError::busy("The TeraBox session could not be used"))?;
                 value.set_sensitive(true);
                 request = request.header(header::COOKIE, value);
             }
@@ -218,7 +239,7 @@ impl Upstream<'_> {
                 .and_then(|location| url.join(location).ok())
                 .ok_or_else(unexpected)?;
         }
-        Err(StreamError::network("Too many redirects from TeraBox"))
+        Err(StreamError::busy("Too many redirects from TeraBox"))
     }
 
     /// Bytes from `start` to at most `end`, and the size of the whole file.
@@ -246,12 +267,12 @@ impl Upstream<'_> {
             | StatusCode::GONE => return Err(Failure::Refused),
             status => {
                 return Err(
-                    StreamError::network(format!("TeraBox refused the video ({status})")).into(),
+                    StreamError::busy(format!("TeraBox refused the video ({status})")).into(),
                 )
             }
         }
 
-        let wrong = || StreamError::network("TeraBox sent the wrong part of the video");
+        let wrong = || StreamError::busy("TeraBox sent the wrong part of the video");
         let (first, last, total) = response
             .headers()
             .get(header::CONTENT_RANGE)
@@ -328,11 +349,16 @@ fn empty(status: u16) -> http::Response<Vec<u8>> {
 
 async fn within(
     limit: Duration,
+    stream: &Stream,
     answer: impl Future<Output = http::Response<Vec<u8>>>,
 ) -> http::Response<Vec<u8>> {
     tokio::time::timeout(limit, answer)
         .await
-        .unwrap_or_else(|_| empty(502))
+        .unwrap_or_else(|_| {
+            let error = StreamError::new("network", "TeraBox took too long to send the video");
+            stream.record(error);
+            empty(502)
+        })
 }
 
 /// Reads from TeraBox while holding one of the `permits`, and only then.
@@ -347,7 +373,7 @@ async fn read_in_slot(
     let _permit = permits
         .acquire()
         .await
-        .map_err(|_| StreamError::network("Streaming stopped"))?;
+        .map_err(|_| StreamError::busy("Streaming stopped"))?;
     // Asked after the wait: the video may be released or the user signed out by now.
     let user = session()?;
     upstream.read_range(&user, url, start, end).await
@@ -368,6 +394,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, StreamError>>,
 {
+    let started = Instant::now();
     let link = stream.link.lock().await.clone();
     let total = link.total;
     let kind = ("Content-Type", stream.content_type.to_string());
@@ -417,7 +444,7 @@ where
             if matches!(result, Err(Failure::Refused)) {
                 let mut current = stream.link.lock().await;
                 if current.url == url {
-                    let error = StreamError::network("TeraBox refused this video");
+                    let error = StreamError::busy("TeraBox refused this video");
                     current.failed = Some((Instant::now(), error));
                 }
             }
@@ -426,8 +453,9 @@ where
         .await;
     }
 
-    match result {
+    let (error, status) = match result {
         Ok((body, size)) if size == total => {
+            stream.recovered(started);
             let part = format!(
                 "bytes {}-{}/{}",
                 start,
@@ -435,12 +463,20 @@ where
                 total
             );
             let length = ("Content-Length", body.len().to_string());
-            reply(206, &[kind, ranges, length, ("Content-Range", part)], body)
+            return reply(206, &[kind, ranges, length, ("Content-Range", part)], body);
         }
-        Ok(_) => empty(502),
-        Err(Failure::Refused) => empty(502),
-        Err(Failure::Other(e)) => empty(e.status()),
-    }
+        Ok(_) => (
+            StreamError::busy("TeraBox sent a different video size"),
+            502,
+        ),
+        Err(Failure::Refused) => (StreamError::busy("TeraBox refused this video"), 502),
+        Err(Failure::Other(e)) => {
+            let status = e.status();
+            (e, status)
+        }
+    };
+    stream.record(error);
+    empty(status)
 }
 
 pub fn protocol(
@@ -482,6 +518,7 @@ async fn answer(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Respo
     let renew = || async { link_for(&stream.params, &session()?).await };
     within(
         REQUEST_TIMEOUT,
+        &stream,
         serve(
             upstream(),
             &PERMITS,
@@ -514,7 +551,7 @@ async fn link_for(params: &DownloadParams, user: &auth::CookieJar) -> Result<Str
         .await;
     link.download_link.ok_or_else(|| {
         StreamError::new(
-            link.error_code.as_deref().unwrap_or("network"),
+            link.error_code.as_deref().unwrap_or("busy"),
             link.error_message.unwrap_or_default(),
         )
     })
@@ -556,7 +593,7 @@ async fn open(
     // One byte shows that ranges work and how big the file is.
     let total = match upstream.read_range(user, &url, 0, 0).await {
         Ok((_, total)) => total,
-        Err(Failure::Refused) => return Err(StreamError::network("TeraBox refused this video")),
+        Err(Failure::Refused) => return Err(StreamError::busy("TeraBox refused this video")),
         Err(Failure::Other(e)) => return Err(e),
     };
     let link = tokio::sync::Mutex::new(Link {
@@ -568,6 +605,7 @@ async fn open(
         params,
         content_type,
         link,
+        problem: Mutex::new(None),
     };
     let id = store
         .insert(stream, session, Instant::now())
@@ -630,6 +668,15 @@ pub async fn prepare_stream(
             error_message: Some(e.message),
             ..Default::default()
         }))
+}
+
+/// Why the player's last request failed. `None` when TeraBox was not the
+/// problem, so ask before releasing the stream.
+#[tauri::command]
+pub fn stream_error(stream_id: String) -> Option<StreamError> {
+    let stream = STREAMS.get(&stream_id, Instant::now())?;
+    let problem = stream.problem.lock().unwrap().clone();
+    problem.map(|(_, error)| error)
 }
 
 #[tauri::command]
@@ -724,6 +771,7 @@ mod tests {
                 params,
                 content_type: "video/mp4",
                 link,
+                problem: Mutex::new(None),
             }
         }
 
@@ -1098,8 +1146,63 @@ mod tests {
             "GET",
             None,
         );
-        let response = within(Duration::from_millis(50), waiting).await;
+        let response = within(Duration::from_millis(50), &stream, waiting).await;
         assert_eq!(response.status(), 502);
+        assert_eq!(problem(&stream).unwrap(), "network");
+    }
+
+    fn problem(stream: &Stream) -> Option<String> {
+        stream
+            .problem
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, e)| e.code.clone())
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_keeps_its_reason() {
+        let server = Server::start(Mock::AllRefused, 1000).await;
+        let stream = server.stream("/old", 1000);
+        let response = ask(&server, &stream, &Mutex::new(0), Some("bytes=0-9")).await;
+        assert_eq!(response.status(), 502);
+        assert_eq!(problem(&stream).unwrap(), "busy");
+
+        let server = Server::start(Mock::Ranges, 1000).await;
+        stream.link.lock().await.url = server.url("/file");
+        let response = ask(&server, &stream, &Mutex::new(0), Some("bytes=0-9")).await;
+        assert_eq!(response.status(), 206);
+        assert_eq!(problem(&stream), None);
+    }
+
+    #[tokio::test]
+    async fn an_older_request_does_not_erase_a_newer_failure() {
+        let server = Server::start(Mock::Ranges, 1000).await;
+        let stream = server.stream("/file", 1000);
+        let other = server.stream("/file", 1000);
+        let permits = Semaphore::new(0);
+        let none = Semaphore::new(0);
+        let renew = || async { Ok(String::new()) };
+        let get = Some("bytes=0-9");
+
+        let older = serve(mock(&server), &permits, &stream, &signed, renew, "GET", get);
+        let newer = async {
+            let waiting = serve(mock(&server), &none, &stream, &signed, renew, "GET", get);
+            let response = within(Duration::from_millis(50), &stream, waiting).await;
+            permits.add_permits(1);
+            response
+        };
+        let (older, newer) = tokio::join!(older, newer);
+        assert_eq!(older.status(), 206);
+        assert_eq!(newer.status(), 502);
+        assert_eq!(problem(&stream).unwrap(), "network");
+        assert_eq!(problem(&other), None);
+
+        ask(&server, &other, &Mutex::new(0), get).await;
+        assert_eq!(problem(&stream).unwrap(), "network");
+
+        ask(&server, &stream, &Mutex::new(0), get).await;
+        assert_eq!(problem(&stream), None);
     }
 
     #[tokio::test]

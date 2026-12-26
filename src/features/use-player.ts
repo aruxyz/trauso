@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { PlayerContext } from "./player-context";
-import { prepareStream, releaseStream } from "../lib/api";
+import { prepareStream, releaseStream, streamError } from "../lib/api";
 import type { StreamErrorCode, TeraboxFileInfo } from "../lib/types";
 
 export type Phase = "ready" | "waiting" | "open" | "error";
@@ -55,8 +55,11 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
   const streamId = useRef<string | null>(null);
   const resumeAt = useRef(0);
   const retried = useRef(false);
-  /** video.error.code that caused the second prepare, 0 for a first one. */
-  const failure = useRef(0);
+  /** False once the viewer pauses, so a recovered stream stays paused. */
+  const wants = useRef(true);
+  /** Seconds really played since the last recovery, and the last position seen. */
+  const played = useRef(0);
+  const seen = useRef(0);
   const focusNext = useRef<string | null>(null);
   const [volume, setVolumeState] = useState(sound.volume);
   const [muted, setMutedState] = useState(sound.muted);
@@ -110,7 +113,7 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
 
   const fail = (code: StreamErrorCode) => {
     setFullscreen(stage.current, false);
-    resumeAt.current = code === "network" ? video.current?.currentTime || resumeAt.current : 0;
+    resumeAt.current = code === "network" || code === "busy" ? video.current?.currentTime || resumeAt.current : 0;
     drop();
     claim(code === "unsupported_format" || code === "no_range" ? "download" : "plate");
     setState({ ...initial(key), phase: "error", code });
@@ -143,13 +146,13 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
       return;
     }
     streamId.current = result.stream_id;
-    if (failure.current === 3 || failure.current === 4) return fail("unsupported_format");
     set({ stream: { id: result.stream_id, url: result.url } });
   };
 
   const prepare = () => {
     retried.current = false;
-    failure.current = 0;
+    wants.current = true;
+    played.current = 0;
     set({ phase: "waiting", code: null, stream: null, since: Date.now(), long: false, needLogin: false });
     focusNext.current = "cancel";
     fetchStream();
@@ -157,6 +160,7 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
 
   const play = () => {
     const element = video.current;
+    wants.current = true;
     if (s.phase === "open") {
       element?.play().catch(() => set({ paused: true }));
       return;
@@ -168,7 +172,10 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
   const toggle = () => {
     if (s.phase !== "open") return play();
     if (video.current?.paused) play();
-    else video.current?.pause();
+    else {
+      wants.current = false;
+      video.current?.pause();
+    }
   };
 
   const signInsAtOpen = useRef(account.signIns);
@@ -221,7 +228,42 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
 
   const progress = () => {
     const element = video.current;
-    if (element && s.phase === "open") set({ time: element.currentTime, buffered: bufferedEnd(element), ended: element.ended });
+    if (!element || s.phase !== "open") return;
+    const step = element.currentTime - seen.current;
+    seen.current = element.currentTime;
+    // Ten seconds of real playback earn the automatic retry back.
+    if (!element.paused && step > 0 && step < 1) played.current += step;
+    if (retried.current && played.current >= 10) retried.current = false;
+    set({ time: element.currentTime, buffered: bufferedEnd(element), ended: element.ended });
+  };
+
+  const recover = async () => {
+    const element = video.current;
+    const id = streamId.current;
+    if (!element?.getAttribute("src") || !id) return;
+    streamId.current = null;
+    const mine = attempt.current;
+    const at = element.currentTime || resumeAt.current;
+    let problem = null;
+    try {
+      // Asked before the release, which would forget the reason.
+      problem = await streamError(id);
+    } catch (e) {
+      console.error("stream_error failed:", e);
+      problem = { error_code: "network" as const };
+    }
+    releaseStream(id).catch((e) => console.error("Could not release the stream:", e));
+    if (mine !== attempt.current) return;
+    if (!problem) return fail("unsupported_format");
+    if (problem.error_code === "login_required") return askLogin();
+    // A dropped connection during playback gets one quiet second link.
+    if (problem.error_code !== "network" || s.phase !== "open" || retried.current) return fail(problem.error_code);
+    retried.current = true;
+    played.current = 0;
+    resumeAt.current = at;
+    // The last picture stays while the second link is fetched.
+    set({ stalled: Date.now() });
+    fetchStream();
   };
 
   const events = {
@@ -230,16 +272,23 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
       element.volume = sound.volume;
       element.muted = sound.muted;
       if (resumeAt.current) element.currentTime = resumeAt.current;
+      seen.current = resumeAt.current;
       // A second link for a playing video leaves the focus where it is.
       if (s.phase !== "open") claim("toggle");
       set({
         phase: "open", time: resumeAt.current, duration: element.duration, paused: true, ended: false, stalled: null,
         ratio: element.videoWidth && element.videoHeight ? element.videoWidth / element.videoHeight : 16 / 9,
       });
-      if (!document.hidden && !env.away) element.play().catch(() => set({ paused: true }));
+      if (wants.current && !document.hidden && !env.away) element.play().catch(() => set({ paused: true }));
     },
-    onPlay: () => set({ paused: false, ended: false }),
+    onPlay: () => {
+      wants.current = true;
+      set({ paused: false, ended: false });
+    },
     onPause: () => {
+      const element = video.current;
+      // Media keys and the system pause count too; an error or the end does not.
+      if (element?.getAttribute("src") && !element.error && !element.ended && streamId.current) wants.current = false;
       stall(false);
       set({ paused: true });
     },
@@ -253,18 +302,7 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
     onWaiting: () => s.phase === "open" && stall(true),
     onPlaying: () => stall(false),
     onCanPlay: () => stall(false),
-    onError: () => {
-      const element = video.current;
-      if (!element?.getAttribute("src") || !streamId.current) return;
-      if (retried.current) return fail("network");
-      retried.current = true;
-      failure.current = element.error?.code ?? 0;
-      resumeAt.current = element.currentTime || resumeAt.current;
-      // The last picture stays while the second link is fetched.
-      release();
-      if (s.phase === "open") set({ stalled: Date.now() });
-      fetchStream();
-    },
+    onError: recover,
   };
 
   // The source is set by hand, so the same address can be loaded a second time.
@@ -314,12 +352,9 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
     seekBy: (step: number) => seek((video.current?.currentTime ?? 0) + step),
     volumeBy: (step: number) => setSound((muted ? 0 : volume) + step, false),
     toggleMute: () => setSound(volume || 1, !muted && volume > 0),
-    dismissLogin: () => set({ needLogin: false }),
-    newLink: () => {
-      const fields = document.querySelectorAll<HTMLInputElement>('[aria-label="TeraBox link"]');
-      const field = [...fields].find((f) => getComputedStyle(f).visibility !== "hidden");
-      field?.focus();
-      field?.select();
+    dismissLogin: () => {
+      focusNext.current = "play";
+      set({ needLogin: false });
     },
     password: env.onPassword,
     account,

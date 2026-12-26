@@ -7,6 +7,7 @@ import type {
   AppSettings,
   TeraboxAccount,
   StreamLink,
+  StreamErrorCode,
 } from "./types";
 
 export async function getTeraboxInfo(
@@ -31,6 +32,11 @@ export async function prepareStream(
 
 export async function releaseStream(streamId: string): Promise<void> {
   return invoke<void>("release_stream", { streamId });
+}
+
+/** Why TeraBox failed the player's last request; null when TeraBox was not the problem. */
+export async function streamError(streamId: string): Promise<{ error_code: StreamErrorCode; error_message?: string | null } | null> {
+  return invoke("stream_error", { streamId });
 }
 
 export async function teraboxAccount(): Promise<TeraboxAccount> {

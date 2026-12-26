@@ -24,8 +24,8 @@ The installer is not code-signed, so Windows SmartScreen may show an "unknown pu
 
 1. Paste a TeraBox link and press Enter.
 2. Enter the link password or sign in, if asked.
-3. Select the files you want and start the download.
-4. Follow progress on the download screen. Use **Show in folder** on a finished file to find it.
+3. All files are selected at first. Untick the ones you do not want, then press **Download**.
+4. Follow progress on the **Downloads** tab. Use **Show in folder** on a finished file to find it.
 
 Files are saved to `Downloads\Trauso` by default. Change the folder, the number of files at the same time, speed limits, and your TeraBox account in **Settings** (gear icon).
 

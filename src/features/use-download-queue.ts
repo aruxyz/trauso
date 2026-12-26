@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { join } from "@tauri-apps/api/path";
-import type { DownloadParams, TeraboxFileInfo } from "../lib/types";
+import type { DownloadParams, TeraboxFileInfo, ShareErrorCode } from "../lib/types";
 import {
   addDownload,
   cancelDownload,
@@ -32,8 +32,12 @@ export interface QueueItem {
   total: number;
   speed: number;
   error?: string;
+  /** TeraBox's reason, when the failure was getting a link. */
+  errorCode?: ShareErrorCode | null;
   /** Full path once saved; aria2 may rename duplicates. */
   savedPath?: string;
+  /** The share it came from, to reopen its password screen. Missing on lists kept by older versions. */
+  link?: string;
 }
 
 const STORAGE_KEY = "trauso-queue";
@@ -41,6 +45,9 @@ const POLL_MS = 1000;
 const MAX_POLL_FAILURES = 5;
 const STILL_REFUSED = "TeraBox still refuses this file after sign-in.";
 const NEEDS_PASSWORD = "Open the link again and enter its password.";
+
+export const needsPassword = (item: QueueItem) =>
+  item.status === "error" && (item.errorCode === "password_required" || item.errorCode === "wrong_password");
 
 const message = (err: unknown) =>
   typeof err === "string" ? err : err instanceof Error ? err.message : JSON.stringify(err);
@@ -100,11 +107,13 @@ export function useDownloadQueue(maxConcurrent: number) {
       starting.current.add(item.id);
       const asked = session.current;
       let signedOut = false;
-      patch(item.id, { status: "fetching_link", error: undefined });
+      let code: ShareErrorCode | null | undefined;
+      patch(item.id, { status: "fetching_link", error: undefined, errorCode: undefined });
       try {
         const link = await getDownloadLink(item.params);
         if (!link.ok || !link.download_link) {
-          signedOut = link.error_code === "login_required";
+          code = link.error_code;
+          signedOut = code === "login_required";
           throw new Error(
             link.error_code === "password_required"
               ? NEEDS_PASSWORD
@@ -140,7 +149,7 @@ export function useDownloadQueue(maxConcurrent: number) {
               prev.map((i) => (i.id === item.id && i.status !== "paused" ? { ...i, status: "pending" } : i)),
             );
           }
-        } else patch(item.id, { status: "error", speed: 0, error: message(err) });
+        } else patch(item.id, { status: "error", speed: 0, error: message(err), errorCode: code });
       } finally {
         starting.current.delete(item.id);
       }
@@ -209,7 +218,7 @@ export function useDownloadQueue(maxConcurrent: number) {
   }, []);
 
   const add = useCallback(
-    (files: TeraboxFileInfo[], params: Omit<DownloadParams, "fs_id">, root: string) => {
+    (files: TeraboxFileInfo[], params: Omit<DownloadParams, "fs_id">, root: string, link?: string) => {
       setPaused(false);
       files.forEach((f) => refused.current.delete(f.fs_id));
       setQueue((prev) => {
@@ -225,6 +234,7 @@ export function useDownloadQueue(maxConcurrent: number) {
             file,
             params: { ...params, fs_id: file.fs_id },
             root,
+            link,
             status: "pending",
             downloaded: 0,
             total: file.size ?? 0,
@@ -290,7 +300,19 @@ export function useDownloadQueue(maxConcurrent: number) {
     setQueue((prev) =>
       prev.map((i) =>
         i.status === "error" && (!id || i.id === id)
-          ? { ...i, status: "pending", gid: undefined, error: undefined }
+          ? { ...i, status: "pending", gid: undefined, error: undefined, errorCode: undefined }
+          : i,
+      ),
+    );
+  }, []);
+
+  /** A share was opened again with its password: its refused files go back in line with the new keys. */
+  const reopen = useCallback((link: string, params: Omit<DownloadParams, "fs_id">) => {
+    setPaused(false);
+    setQueue((prev) =>
+      prev.map((i) =>
+        i.link === link && needsPassword(i)
+          ? { ...i, params: { ...params, fs_id: i.id }, status: "pending", gid: undefined, error: undefined, errorCode: undefined }
           : i,
       ),
     );
@@ -309,7 +331,7 @@ export function useDownloadQueue(maxConcurrent: number) {
     }
   }, []);
 
-  return { queue, paused, needsLogin, signedIn, add, pause, resume, pauseAll, resumeAll, retryFailed, remove };
+  return { queue, paused, needsLogin, signedIn, add, pause, resume, pauseAll, resumeAll, retryFailed, reopen, remove };
 }
 
 export type DownloadQueue = ReturnType<typeof useDownloadQueue>;
