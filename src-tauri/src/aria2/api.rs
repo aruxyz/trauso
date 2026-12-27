@@ -143,7 +143,7 @@ impl Aria2Client {
             format!("--max-overall-download-limit={}K", overall_limit),
             format!("--max-download-limit={}K", download_limit),
             "--file-allocation=none".to_string(),
-            "--continue=true".to_string(),
+            "--continue=false".to_string(),
             "--auto-file-renaming=true".to_string(),
             "--allow-overwrite=false".to_string(),
         ];
@@ -276,6 +276,12 @@ impl Aria2Client {
             })
             .unwrap_or_else(|| "unknown".to_string());
 
+        let download_status = DownloadStatus::from(status.status.as_str());
+        let error_kind = (download_status == DownloadStatus::Error)
+            .then(|| error_kind(status.error_code.as_deref(), status.error_message.as_deref()))
+            .flatten()
+            .map(String::from);
+
         Ok(DownloadInfo {
             gid: status.gid,
             filename,
@@ -283,8 +289,9 @@ impl Aria2Client {
             downloaded,
             speed,
             progress,
-            status: DownloadStatus::from(status.status.as_str()),
+            status: download_status,
             error_message: status.error_message.as_deref().map(without_urls),
+            error_kind,
         })
     }
 
@@ -376,6 +383,10 @@ impl Aria2Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     #[test]
     fn links_are_removed_from_error_messages() {
@@ -384,5 +395,186 @@ mod tests {
             "Failed: URI=[link] (403)"
         );
         assert_eq!(without_urls("Network problem"), "Network problem");
+    }
+
+    #[test]
+    fn errors_get_the_kind_measured_on_the_bundled_aria2() {
+        let status = |n: u16| format!("The response status is not successful. status={}", n);
+        let kind = |code: &str, message: &str| error_kind(Some(code), Some(message));
+
+        for n in [403, 410] {
+            assert_eq!(kind("22", &status(n)), Some("link_refused"));
+        }
+        for n in [429, 500] {
+            assert_eq!(kind("22", &status(n)), Some("server_busy"));
+        }
+        assert_eq!(kind("22", &status(416)), None);
+        assert_eq!(kind("24", "Authorization failed."), Some("link_refused"));
+        assert_eq!(kind("29", &status(503)), Some("server_busy"));
+        assert_eq!(kind("3", "Resource not found"), Some("not_found"));
+        assert_eq!(kind("1", "Network problem has occurred. cause:refused"), Some("network"));
+        assert_eq!(kind("19", "Name resolution failed"), Some("network"));
+        assert_eq!(kind("9", ""), Some("disk_full"));
+        assert_eq!(kind("1", "Download aborted."), None);
+        assert_eq!(kind("8", "No URI available."), None);
+        assert_eq!(error_kind(None, None), None);
+    }
+
+    #[test]
+    fn download_options_follow_the_app() {
+        let json = |single| {
+            serde_json::to_value(Aria2Options::for_download(None, "d".into(), None, single)).unwrap()
+        };
+        for (single, connections) in [(false, "4"), (true, "1")] {
+            let options = json(single);
+            assert_eq!(options["split"], connections);
+            assert_eq!(options["max-connection-per-server"], connections);
+            assert_eq!(options["continue"], "false");
+            assert_eq!(options["user-agent"], crate::terabox::USER_AGENT);
+        }
+        assert_eq!(
+            crate::settings::types::AppSettings::default().user_agent,
+            crate::terabox::USER_AGENT
+        );
+    }
+
+    const SIZE: usize = 8 * 1024 * 1024;
+
+    #[derive(Default)]
+    struct Link {
+        /// Bytes served before the link starts answering 403.
+        budget: Option<usize>,
+        sent: AtomicUsize,
+        range_starts: Mutex<Vec<usize>>,
+    }
+
+    async fn serve(mut socket: TcpStream, data: Arc<Vec<u8>>, link: Arc<Link>) {
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match socket.read(&mut buffer).await {
+                Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                _ => return,
+            }
+        }
+        let spent = || link.budget.is_some_and(|b| link.sent.load(SeqCst) >= b);
+        if spent() {
+            let refusal = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(refusal).await;
+            return;
+        }
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let range = request
+            .lines()
+            .find_map(|line| line.strip_prefix("range: bytes="))
+            .and_then(|range| range.split_once('-'));
+        let (mut position, end, status) = match range {
+            Some((start, end)) => {
+                let start: usize = start.parse().unwrap();
+                let end = end.trim().parse().unwrap_or(SIZE - 1);
+                link.range_starts.lock().unwrap().push(start);
+                let status = format!(
+                    "206 Partial Content\r\nContent-Range: bytes {}-{}/{}",
+                    start, end, SIZE
+                );
+                (start, end + 1, status)
+            }
+            None => (0, SIZE, "200 OK".to_string()),
+        };
+        let head = format!(
+            "HTTP/1.1 {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+            status,
+            end - position
+        );
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        while position < end && !spent() {
+            let next = end.min(position + 64 * 1024);
+            link.sent.fetch_add(next - position, SeqCst);
+            if socket.write_all(&data[position..next]).await.is_err() {
+                return;
+            }
+            position = next;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn mock_link(data: Arc<Vec<u8>>, budget: Option<usize>) -> (String, Arc<Link>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let link = Arc::new(Link { budget, ..Default::default() });
+        let shared = link.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(socket, data.clone(), shared.clone()));
+            }
+        });
+        (url, link)
+    }
+
+    async fn download(client: &Aria2Client, url: &str, dir: &Path, single: bool) -> DownloadInfo {
+        let dir = dir.to_string_lossy().into_owned();
+        let options = Aria2Options::for_download(None, dir, Some("file.bin".into()), single);
+        let gid = client.add_uri(url, Some(options)).await.unwrap();
+        for _ in 0..400 {
+            let info = client.get_download_info(&gid).await.unwrap();
+            if matches!(info.status, DownloadStatus::Complete | DownloadStatus::Error) {
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("download did not finish");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_link_continues_the_partial_file() {
+        let aria2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../aria2/aria2c.exe");
+        if !cfg!(windows) || !aria2.is_file() {
+            eprintln!("skipped: no bundled aria2c for this system");
+            return;
+        }
+        let data: Arc<Vec<u8>> =
+            Arc::new((0..SIZE as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect());
+        let dir = TempDir(std::env::temp_dir().join(format!("trauso-test-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("file.bin");
+        let control = dir.0.join("file.bin.aria2");
+        // Dropping the client kills its aria2c, also when an assert fails.
+        let client = Aria2Client::new();
+        client.start_daemon(&aria2).await.unwrap();
+
+        let (first, _) = mock_link(data.clone(), Some(3 * 1024 * 1024)).await;
+        let refused = download(&client, &first, &dir.0, false).await;
+        assert_eq!(refused.error_kind.as_deref(), Some("link_refused"));
+        assert!(refused.downloaded > 0 && (refused.downloaded as usize) < SIZE);
+        assert!(control.is_file());
+        let partial = std::fs::read(&file).unwrap();
+
+        let (second, link) = mock_link(data.clone(), None).await;
+        let done = download(&client, &second, &dir.0, true).await;
+        assert_eq!(done.status, DownloadStatus::Complete);
+        assert_eq!(done.filename, "file.bin");
+        assert!(std::fs::read(&file).unwrap() == *data, "wrong bytes");
+        assert!(!link.range_starts.lock().unwrap().is_empty(), "started over");
+        assert!(link.range_starts.lock().unwrap().iter().all(|&start| start > 0));
+        assert!(link.sent.load(SeqCst) < SIZE - 1024 * 1024, "downloaded again");
+
+        // Without its control file the holed partial must not pass as progress.
+        std::fs::write(&file, &partial).unwrap();
+        assert!(!control.exists());
+        let (third, _) = mock_link(data.clone(), None).await;
+        let renamed = download(&client, &third, &dir.0, true).await;
+        assert_eq!(renamed.filename, "file.1.bin");
+        assert!(std::fs::read(dir.0.join("file.1.bin")).unwrap() == *data, "wrong bytes");
+        assert!(std::fs::read(&file).unwrap() == partial, "old file changed");
     }
 }

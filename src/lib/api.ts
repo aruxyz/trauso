@@ -18,9 +18,10 @@ export async function getTeraboxInfo(
 }
 
 export async function getDownloadLink(
-  params: DownloadParams
+  params: DownloadParams,
+  fresh?: boolean
 ): Promise<DownloadLink> {
-  return invoke<DownloadLink>("get_download_link", { params });
+  return invoke<DownloadLink>("get_download_link", { params, fresh });
 }
 
 export async function prepareStream(
@@ -74,9 +75,10 @@ export async function isAria2Running(): Promise<boolean> {
 export async function addDownload(
   url: string,
   dir?: string,
-  filename?: string
+  filename?: string,
+  singleConnection?: boolean
 ): Promise<string> {
-  return invoke<string>("add_download", { url, dir, filename });
+  return invoke<string>("add_download", { url, dir, filename, singleConnection });
 }
 
 export async function getDownloadStatus(gid: string): Promise<DownloadInfo> {

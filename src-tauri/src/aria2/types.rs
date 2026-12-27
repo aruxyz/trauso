@@ -1,3 +1,4 @@
+use crate::terabox;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,13 +37,36 @@ impl Default for Aria2Options {
             max_connection_per_server: Some("4".to_string()),
             split: Some("4".to_string()),
             min_split_size: Some("1M".to_string()),
-            user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()),
+            user_agent: Some(terabox::USER_AGENT.to_string()),
             out: None,
             header: None,
             timeout: Some("180".to_string()),
             file_allocation: Some("none".to_string()),
-            continue_download: Some("true".to_string()),
+            // Partials with a .aria2 control file resume anyway. "true" would also
+            // append to any same-named file, or call a holed partial complete.
+            continue_download: Some("false".to_string()),
         }
+    }
+}
+
+impl Aria2Options {
+    pub fn for_download(
+        header: Option<Vec<String>>,
+        dir: String,
+        out: Option<String>,
+        single_connection: bool,
+    ) -> Self {
+        let mut options = Self {
+            header,
+            dir: Some(dir),
+            out,
+            ..Default::default()
+        };
+        if single_connection {
+            options.split = Some("1".to_string());
+            options.max_connection_per_server = Some("1".to_string());
+        }
+        options
     }
 }
 
@@ -127,6 +151,29 @@ pub struct DownloadInfo {
     pub progress: f64,
     pub status: DownloadStatus,
     pub error_message: Option<String>,
+    pub error_kind: Option<String>,
+}
+
+/// What the app can do about a failed download, from aria2's errorCode and message.
+pub fn error_kind(code: Option<&str>, message: Option<&str>) -> Option<&'static str> {
+    let message = message.unwrap_or_default();
+    match code? {
+        "24" => Some("link_refused"),
+        // Most HTTP failures share code 22, only the message has the status.
+        "22" => match message.rsplit_once("status=")?.1.trim().parse::<u16>().ok()? {
+            401 | 403 | 410 => Some("link_refused"),
+            404 => Some("not_found"),
+            429 | 500..=599 => Some("server_busy"),
+            _ => None,
+        },
+        "29" => Some("server_busy"),
+        "3" | "4" => Some("not_found"),
+        "2" | "6" | "19" => Some("network"),
+        // A refused or reset connection is reported as the unknown error 1.
+        "1" if message.starts_with("Network problem") => Some("network"),
+        "9" => Some("disk_full"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

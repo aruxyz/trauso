@@ -113,7 +113,7 @@ export function usePlayer(file: TeraboxFileInfo | undefined) {
 
   const fail = (code: StreamErrorCode) => {
     setFullscreen(stage.current, false);
-    resumeAt.current = code === "network" || code === "busy" ? video.current?.currentTime || resumeAt.current : 0;
+    resumeAt.current = code === "network" || code === "busy" || code === "server_error" ? video.current?.currentTime || resumeAt.current : 0;
     drop();
     claim(code === "unsupported_format" || code === "no_range" ? "download" : "plate");
     setState({ ...initial(key), phase: "error", code });

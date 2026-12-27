@@ -16,6 +16,7 @@ const percent = (item: QueueItem) =>
 const STATUS: Record<QueueItem["status"], string> = {
   pending: "Waiting",
   fetching_link: "Getting link",
+  renewing: "Renewing",
   downloading: "Downloading",
   paused: "Paused",
   completed: "Saved",
@@ -27,7 +28,7 @@ const canRetry = (item: QueueItem) => item.status === "error" && item.errorCode 
 
 const reason = (item: QueueItem) =>
   !needsPassword(item)
-    ? rowError(item.errorCode, item.error)
+    ? rowError(item.errorCode, item.error, item.errorKind)
     : item.link
       ? "The link needs its password again."
       : "Open the link again with its password, then download again.";
@@ -113,7 +114,9 @@ export function DownloadsScreen({ downloads, account, onFiles, onPassword }: Pro
         : speed > 0
           ? `${formatSize(speed)}/s, ${formatLeft((totalBytes - doneBytes) / speed).toLowerCase()}`
           : canPause
-            ? running.some((i) => i.status === "fetching_link") ? "Getting link, big files take longer" : "Starting"
+            ? running.some((i) => i.status === "renewing")
+              ? "Getting a new link"
+              : running.some((i) => i.status === "fetching_link") ? "Getting link, big files take longer" : "Starting"
             : saved.length ? `${formatSize(saved.reduce((s, i) => s + i.total, 0))} saved` : "Nothing was saved";
 
   return (
@@ -240,13 +243,13 @@ const Row = memo(function Row({ item, quiet, password, pause, resume, retry, rem
       </div>
       {status === "error" && !quiet ? (
         <p className="why sm red" title={item.error}>{reason(item)}</p>
-      ) : status === "downloading" || status === "paused" ? (
+      ) : status === "downloading" || status === "paused" || status === "renewing" ? (
         <>
           <div className="prog">
             <span className="meter" role="progressbar" aria-label={name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}>
               <i style={{ width: `${value}%`, background: status === "paused" ? "var(--edge)" : undefined }} />
             </span>
-            <span className="sm t2"><span>{formatSize(item.downloaded)} of {formatSize(item.total)}</span><span>{value}%</span></span>
+            <span className="sm t2"><span>{status === "renewing" ? "Getting a new link" : `${formatSize(item.downloaded)} of ${formatSize(item.total)}`}</span><span>{value}%</span></span>
           </div>
           <span className="sm r">{status === "downloading" ? (item.speed > 0 ? `${formatSize(item.speed)}/s` : "Starting") : ""}</span>
         </>

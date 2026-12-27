@@ -1,3 +1,4 @@
+use crate::terabox;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,7 +21,7 @@ impl Default for AppSettings {
             max_connections: 16,
             split_count: 16,
             min_split_size: "1M".to_string(),
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
+            user_agent: terabox::USER_AGENT.to_string(),
             auto_start_aria2: true,
             theme: "system".to_string(),
             max_overall_download_limit_kb_per_sec: 0,

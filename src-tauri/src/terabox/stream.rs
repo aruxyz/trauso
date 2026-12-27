@@ -299,7 +299,7 @@ impl Upstream<'_> {
 }
 
 /// `bytes 0-9/100` as (0, 9, 100).
-fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub(super) fn content_range(value: &str) -> Option<(u64, u64, u64)> {
     let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = range.split_once('-')?;
     Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()?))
@@ -515,7 +515,8 @@ async fn answer(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Respo
             .ok_or_else(|| StreamError::new("invalid_url", "This video was closed"))?;
         signed_in(app)
     };
-    let renew = || async { link_for(&stream.params, &session()?).await };
+    // Only asked after TeraBox refused the address, so a cached one is no use.
+    let renew = || async { link_for(&stream.params, &session()?, true).await };
     within(
         REQUEST_TIMEOUT,
         &stream,
@@ -545,9 +546,13 @@ fn upstream() -> Upstream<'static> {
     }
 }
 
-async fn link_for(params: &DownloadParams, user: &auth::CookieJar) -> Result<String, StreamError> {
+async fn link_for(
+    params: &DownloadParams,
+    user: &auth::CookieJar,
+    fresh: bool,
+) -> Result<String, StreamError> {
     let link = crate::TERABOX_API
-        .get_download_link(params.clone(), Some(user))
+        .get_download_link(params.clone(), Some(user), fresh)
         .await;
     link.download_link.ok_or_else(|| {
         StreamError::new(
@@ -629,7 +634,7 @@ async fn prepare(
     // Read before the cookies, so a sign-out from here on is noticed.
     let session = STREAMS.session();
     let user = signed_in(app)?;
-    let url = link_for(&params, &user).await?;
+    let url = link_for(&params, &user, false).await?;
     let (id, total) = open(
         &STREAMS,
         session,

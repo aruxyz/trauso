@@ -47,9 +47,10 @@ async fn get_terabox_info(
 async fn get_download_link(
     handle: tauri::AppHandle,
     params: DownloadParams,
+    fresh: Option<bool>,
 ) -> Result<DownloadLink, String> {
     let user = auth::user_cookies(&handle);
-    Ok(TERABOX_API.get_download_link(params, user.as_ref()).await)
+    Ok(TERABOX_API.get_download_link(params, user.as_ref(), fresh.unwrap_or(false)).await)
 }
 
 // Cookie reads and new windows deadlock Windows in sync commands, keep these async.
@@ -169,6 +170,7 @@ async fn add_download(
     url: String,
     dir: Option<String>,
     filename: Option<String>,
+    single_connection: Option<bool>,
 ) -> Result<String, String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("Only http(s) links can be downloaded".to_string());
@@ -181,12 +183,12 @@ async fn add_download(
     let user = auth::user_cookies(&handle);
     let header = TERABOX_API.download_headers(&url, user.as_ref())?;
 
-    let options = Aria2Options {
+    let options = Aria2Options::for_download(
         header,
-        dir: Some(target_dir(&downloads, dir.as_deref())?.to_string_lossy().into_owned()),
-        out: filename.as_deref().map(safe_name),
-        ..Default::default()
-    };
+        target_dir(&downloads, dir.as_deref())?.to_string_lossy().into_owned(),
+        filename.as_deref().map(safe_name),
+        single_connection.unwrap_or(false),
+    );
 
     let client = ARIA2_CLIENT.lock().await;
     client.add_uri(&url, Some(options)).await

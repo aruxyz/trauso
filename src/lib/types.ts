@@ -20,7 +20,9 @@ export type ShareErrorCode =
   | "login_required"
   | "network"
   | "busy"
-  | "too_large";
+  | "server_error"
+  | "too_large"
+  | "verification";
 
 export interface TeraboxInfo {
   ok: boolean;
@@ -70,6 +72,9 @@ export interface DownloadLink {
   error_message?: string | null;
 }
 
+/** Why aria2 stopped a download, when the backend can tell. */
+export type DownloadErrorKind = "link_refused" | "server_busy" | "not_found" | "network" | "disk_full";
+
 export interface DownloadInfo {
   gid: string;
   filename: string;
@@ -79,6 +84,7 @@ export interface DownloadInfo {
   progress: number;
   status: "active" | "waiting" | "paused" | "complete" | "error" | "removed";
   error_message: string | null;
+  error_kind: DownloadErrorKind | null;
 }
 
 export type DownloadStatus = DownloadInfo["status"];
