@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **MAJOR UPDATE: THE BIG ARCHITECTURE HAS BEEN FIXED!**
+> Trauso was reworked from the inside, and downloads now recover by themselves when TeraBox refuses a link. Had problems with an old version? [Get the latest release](https://github.com/aruxyz/trauso/releases/latest).
+
 <div align="center">
 
 <img src="src-tauri/icons/128x128@2x.png" width="88" alt="">
